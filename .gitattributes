@@ -1,0 +1,4 @@
+# LF everywhere, so editors and AI edit tools see the same bytes on every platform
+* text=auto eol=lf
+*.png binary
+*.wasm binary

@@ -1,0 +1,21 @@
+{
+    "C_Cpp.default.compileCommands": "${workspaceFolder}/build/compile_commands.json",
+    "C_Cpp.default.cppStandard": "c++17",
+    "C_Cpp.default.includePath": ["${workspaceFolder}/include", "${env:EMSDK}/upstream/emscripten/cache/sysroot/include"],
+    "C_Cpp.clang_format_style": "file",
+    "C_Cpp.formatting": "clangFormat",
+    "editor.formatOnSave": false,
+    "files.eol": "\n",
+    "files.associations": {
+        "*.h": "cpp"
+    },
+    "files.exclude": {
+        "build/native-*": true,
+        "build/wasm-*": true
+    },
+    "search.exclude": {
+        "build": true,
+        "dist-wasm": true,
+        "node_modules": true
+    }
+}

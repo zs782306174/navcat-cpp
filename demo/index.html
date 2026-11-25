@@ -1,0 +1,1523 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>navcat wasm test scene</title>
+<link rel="icon" href="data:," />
+<style>
+    :root {
+        --bg: #161a22;
+        --panel: rgba(22, 26, 34, 0.92);
+        --border: #2c3442;
+        --text: #d9dee7;
+        --muted: #8b95a7;
+        --accent: #4da3ff;
+        --danger: #ff6b6b;
+    }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; height: 100%; overflow: hidden; background: var(--bg); color: var(--text);
+        font: 13px/1.4 system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif; }
+    #viewport { position: fixed; inset: 0 330px 0 0; }
+    @media (max-width: 800px) { #viewport { right: 0; } }
+    #viewport canvas { display: block; }
+
+    #toolbar { position: fixed; top: 12px; left: 12px; display: flex; gap: 6px; flex-wrap: wrap; max-width: calc(100vw - 360px); }
+    #toolbar button { background: var(--panel); color: var(--text); border: 1px solid var(--border); border-radius: 6px;
+        padding: 6px 10px; cursor: pointer; font: inherit; }
+    #toolbar button.active { border-color: var(--accent); color: #fff; background: #1f3b5c; }
+    #toolbar button kbd { color: var(--muted); font-size: 11px; margin-left: 4px; }
+    #toolbar .separator { width: 1px; background: var(--border); margin: 2px 4px; }
+    #toolbar button.generate.dirty { border-color: #ffb454; color: #ffd28a; background: #3a2c14; }
+
+    #hint { position: fixed; top: 52px; left: 12px; color: var(--muted); background: var(--panel); border: 1px solid var(--border);
+        border-radius: 6px; padding: 6px 10px; max-width: 520px; }
+    #hint.flash { color: #ffd166; }
+
+    #stats { position: fixed; left: 12px; bottom: 12px; background: var(--panel); border: 1px solid var(--border); border-radius: 6px;
+        padding: 8px 10px; font: 12px/1.5 ui-monospace, Consolas, monospace; white-space: pre; pointer-events: none; }
+
+    #panel { position: fixed; top: 0; right: 0; bottom: 0; width: 330px; overflow-y: auto; background: var(--panel);
+        border-left: 1px solid var(--border); padding: 8px 12px 24px; }
+    #panel h1 { font-size: 15px; margin: 6px 0 10px; }
+    #panel details { border-top: 1px solid var(--border); padding: 6px 0; }
+    #panel summary { cursor: pointer; font-weight: 600; padding: 4px 0; }
+    .row { display: grid; grid-template-columns: 92px 1fr 52px; align-items: center; gap: 8px; margin: 5px 0; }
+    .row .value { text-align: right; color: var(--muted); font: 12px ui-monospace, Consolas, monospace; }
+    .row input[type=range] { width: 100%; accent-color: var(--accent); }
+    .row select { grid-column: 2 / 4; background: #10141b; color: var(--text); border: 1px solid var(--border); border-radius: 4px; padding: 3px; }
+    .check { display: flex; align-items: center; gap: 6px; margin: 4px 0; cursor: pointer; }
+    .check input { accent-color: var(--accent); }
+    .buttons { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0; }
+    .buttons button { background: #222a37; color: var(--text); border: 1px solid var(--border); border-radius: 4px; padding: 4px 9px;
+        cursor: pointer; font: inherit; }
+    .buttons button:hover { border-color: var(--accent); }
+    .note { color: var(--muted); font-size: 12px; margin: 4px 0; }
+    #selection { font: 12px/1.5 ui-monospace, Consolas, monospace; white-space: pre; color: var(--muted); }
+    #log { color: var(--danger); font-size: 12px; white-space: pre-wrap; }
+
+    #error { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; background: rgba(10, 12, 16, 0.92); }
+    #error[hidden] { display: none; }
+    #error div { max-width: 560px; background: var(--panel); border: 1px solid var(--danger); border-radius: 8px; padding: 18px 22px; }
+    #error code { background: #10141b; padding: 1px 5px; border-radius: 3px; }
+</style>
+<script type="importmap">
+{
+    "imports": {
+        "three": "/node_modules/three/build/three.module.js",
+        "three/addons/": "/node_modules/three/examples/jsm/"
+    }
+}
+</script>
+<!-- classic script: defines the global createNavcatWasm and loads navcat-wasm.wasm from the same directory -->
+<script src="/dist-wasm/navcat-wasm.js"></script>
+</head>
+<body>
+<div id="viewport"></div>
+<div id="toolbar"></div>
+<div id="hint"></div>
+<div id="stats"></div>
+<aside id="panel"><h1>navcat wasm test scene</h1></aside>
+<div id="error" hidden><div id="error-text"></div></div>
+
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+const STORAGE_KEY = 'navcat-wasm-demo';
+/** the layout below (camera, presets) was designed for this map size */
+const BASE_WORLD_SIZE = 40;
+
+const showError = (html) => {
+    document.getElementById('error-text').innerHTML = html;
+    document.getElementById('error').hidden = false;
+};
+
+if (location.protocol === 'file:' || typeof createNavcatWasm !== 'function') {
+    showError(
+        'Could not load <code>/dist-wasm/navcat-wasm.js</code>.<br><br>' +
+            '1. Build it first: <code>pnpm build:wasm</code><br>' +
+            '2. Then start the local server: <code>pnpm demo</code> and open <code>http://127.0.0.1:5173/</code><br><br>' +
+            'Browsers do not let file:// pages load .wasm, so this file cannot be opened by double-clicking it.',
+    );
+    throw new Error('navcat-wasm.js not loaded');
+}
+
+const nc = await createNavcatWasm();
+
+/* ------------------------------------------------------------ settings */
+
+const settings = {
+    mode: 'target',
+    world: { size: BASE_WORLD_SIZE },
+    cube: { w: 2, d: 2, h: 1.5, rot: 0, snap: 0.5 },
+    nav: { cellSize: 0.2, cellHeight: 0.2, radius: 0.4, height: 1.8, climb: 0.5, slope: 45, tiled: false, show: true, auto: false },
+    agent: {
+        radius: 0.4,
+        height: 1.8,
+        maxSpeed: 3.5,
+        maxAcceleration: 10,
+        collisionQueryRange: 3,
+        separationWeight: 2,
+        anticipateTurns: true,
+        obstacleAvoidance: true,
+        separation: true,
+        optimizeVis: true,
+        optimizeTopo: true,
+        quality: 'default',
+        spawnCount: 20,
+    },
+    sim: { paused: false, speed: 1, showPaths: true, onlySelected: false },
+};
+
+let cubes = [];
+
+/** half the map side; the map is the square [-half, half] on x and z */
+const half = () => settings.world.size / 2;
+
+const loadSaved = () => {
+    try {
+        const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? 'null');
+        if (!saved) return false;
+        if (Array.isArray(saved.cubes)) cubes = saved.cubes;
+        Object.assign(settings.world, saved.world ?? {});
+        Object.assign(settings.nav, saved.nav ?? {});
+        Object.assign(settings.agent, saved.agent ?? {});
+        Object.assign(settings.cube, saved.cube ?? {});
+        return true;
+    } catch {
+        return false;
+    }
+};
+
+const save = () => {
+    try {
+        localStorage.setItem(
+            STORAGE_KEY,
+            JSON.stringify({ cubes, world: settings.world, nav: settings.nav, agent: settings.agent, cube: settings.cube }),
+        );
+    } catch {
+        // storage unavailable (private mode etc.), the demo works without it
+    }
+};
+
+/* --------------------------------------------------------------- scene */
+
+const viewport = document.getElementById('viewport');
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.setSize(viewport.clientWidth, viewport.clientHeight);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFShadowMap;
+viewport.append(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x161a22);
+
+const camera = new THREE.PerspectiveCamera(50, viewport.clientWidth / viewport.clientHeight, 0.1, 400);
+camera.position.set(-6, 34, 34);
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.target.set(2, 0, 0);
+controls.enableDamping = true;
+controls.maxPolarAngle = Math.PI * 0.48;
+
+scene.add(new THREE.HemisphereLight(0xdfe8ff, 0x30343c, 1.3));
+const sun = new THREE.DirectionalLight(0xffffff, 1.8);
+sun.castShadow = true;
+scene.add(sun);
+
+const ground = new THREE.Mesh(new THREE.BufferGeometry(), new THREE.MeshStandardMaterial({ color: 0x3a4150, roughness: 0.95 }));
+ground.receiveShadow = true;
+scene.add(ground);
+let grid = null;
+
+/** resizes the ground, grid, shadow frustum and camera range to settings.world.size */
+const applyWorldSize = () => {
+    const size = settings.world.size;
+    const h = size / 2;
+
+    ground.geometry.dispose();
+    ground.geometry = new THREE.PlaneGeometry(size, size).rotateX(-Math.PI / 2);
+    ground.updateMatrixWorld();
+
+    if (grid) {
+        scene.remove(grid);
+        grid.geometry.dispose();
+        grid.material.dispose();
+    }
+    grid = new THREE.GridHelper(size, size, 0x566074, 0x434b5b);
+    grid.position.y = 0.002;
+    scene.add(grid);
+
+    // keep the light direction, move it out so the shadow frustum covers the whole map
+    sun.position.set(0.45, 0.9, 0.3).multiplyScalar(BASE_WORLD_SIZE + size);
+    const extent = h * 1.25 + 4;
+    Object.assign(sun.shadow.camera, { left: -extent, right: extent, top: extent, bottom: -extent, near: 1 });
+    sun.shadow.camera.far = sun.position.length() + size + 20;
+    sun.shadow.camera.updateProjectionMatrix();
+    const mapSize = size > 100 ? 4096 : 2048;
+    if (sun.shadow.mapSize.x !== mapSize) {
+        sun.shadow.mapSize.set(mapSize, mapSize);
+        sun.shadow.map?.dispose();
+        sun.shadow.map = null;
+    }
+
+    camera.far = Math.max(400, size * 5);
+    camera.updateProjectionMatrix();
+};
+
+let appliedWorldSize = BASE_WORLD_SIZE;
+/** called when settings.world.size changes: rescales the view and rebuilds the navmesh */
+const onWorldSizeChanged = (rebuild = true) => {
+    const ratio = settings.world.size / appliedWorldSize;
+    appliedWorldSize = settings.world.size;
+    camera.position.multiplyScalar(ratio);
+    controls.target.multiplyScalar(ratio);
+    applyWorldSize();
+    syncCubeMeshes();
+    if (!rebuild) return;
+    save();
+    markNavMeshDirty();
+};
+
+/** cubes whose centre lies off the map are kept, but hidden and left out of the navmesh */
+const isOnMap = (cube) => Math.abs(cube.x) <= half() && Math.abs(cube.z) <= half();
+
+// unit cube with its base at y = 0, scaled per placed cube
+const cubeGeometry = new THREE.BoxGeometry(1, 1, 1).translate(0, 0.5, 0);
+const cubeEdges = new THREE.EdgesGeometry(cubeGeometry);
+const cubeMaterial = new THREE.MeshStandardMaterial({ color: 0x98a2b6, roughness: 0.85 });
+const cubeEdgeMaterial = new THREE.LineBasicMaterial({ color: 0x5d6678 });
+const cubeHoverMaterial = new THREE.MeshStandardMaterial({ color: 0xff7b72, roughness: 0.85 });
+const cubeEditMaterial = new THREE.MeshStandardMaterial({ color: 0x5fb0ff, roughness: 0.7, emissive: 0x0b2a4a });
+const cubeGroup = new THREE.Group();
+scene.add(cubeGroup);
+
+const ghost = new THREE.Mesh(
+    cubeGeometry,
+    new THREE.MeshStandardMaterial({ color: 0x4da3ff, transparent: true, opacity: 0.45, depthWrite: false }),
+);
+ghost.visible = false;
+scene.add(ghost);
+let ghostCube = null;
+
+const navGroup = new THREE.Group();
+scene.add(navGroup);
+
+const markerGroup = new THREE.Group();
+scene.add(markerGroup);
+
+const pathGeometry = new THREE.BufferGeometry();
+let pathCapacity = 0;
+const paths = new THREE.LineSegments(pathGeometry, new THREE.LineBasicMaterial({ color: 0xffd166, transparent: true, opacity: 0.8 }));
+paths.frustumCulled = false;
+scene.add(paths);
+
+/* ------------------------------------------------------------- cubes */
+
+/** index of the cube being edited in the "Edit cube" mode, -1 for none */
+let editIndex = -1;
+
+const syncCubeMeshes = () => {
+    hovered = null;
+    cubeGroup.clear();
+    cubes.forEach((cube, index) => {
+        if (!isOnMap(cube)) return;
+        const mesh = new THREE.Mesh(cubeGeometry, index === editIndex ? cubeEditMaterial : cubeMaterial);
+        mesh.position.set(cube.x, cube.y, cube.z);
+        mesh.rotation.y = THREE.MathUtils.degToRad(cube.rot);
+        mesh.scale.set(cube.w, cube.h, cube.d);
+        mesh.castShadow = true;
+        mesh.receiveShadow = true;
+        mesh.userData.index = index;
+        mesh.add(new THREE.LineSegments(cubeEdges, cubeEdgeMaterial));
+        cubeGroup.add(mesh);
+    });
+    cubeGroup.updateMatrixWorld(true);
+};
+
+const history = [];
+const pushHistory = () => {
+    history.push(JSON.stringify(cubes));
+    if (history.length > 100) history.shift();
+};
+
+const editCubes = (change) => {
+    pushHistory();
+    change();
+    syncCubeMeshes();
+    save();
+    markNavMeshDirty();
+};
+
+const undo = () => {
+    const previous = history.pop();
+    if (previous === undefined) return;
+    cubes = JSON.parse(previous);
+    editIndex = -1;
+    syncCubeMeshes();
+    save();
+    markNavMeshDirty();
+};
+
+const mulberry32 = (seed) => () => {
+    seed |= 0;
+    seed = (seed + 0x6d2b79f5) | 0;
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+let presetSeed = 1;
+
+const PRESETS = {
+    Sample: () => {
+        const list = [
+            // wall across the map with a gap in the middle
+            { x: 0, y: 0, z: -10.5, w: 0.6, d: 19, h: 2.2, rot: 0 },
+            { x: 0, y: 0, z: 10.5, w: 0.6, d: 19, h: 2.2, rot: 0 },
+            // rooms on the left
+            { x: -10, y: 0, z: -4, w: 12, d: 0.6, h: 2.2, rot: 0 },
+            { x: -12, y: 0, z: 6, w: 0.6, d: 8, h: 2.2, rot: 0 },
+            // scattered obstacles
+            { x: -8, y: 0, z: 12, w: 3, d: 3, h: 1.2, rot: 30 },
+            { x: -15, y: 0, z: -13, w: 2, d: 5, h: 1.5, rot: 0 },
+            { x: 7, y: 0, z: -10, w: 4, d: 2, h: 1.5, rot: 45 },
+            { x: 9, y: 0, z: 2, w: 2.5, d: 2.5, h: 3, rot: 0 },
+            { x: 5, y: 0, z: 7, w: 1.5, d: 6, h: 1, rot: -20 },
+        ];
+        // stairs up to a platform in the far corner (steps below the 0.5 m climb height)
+        for (let i = 0; i < 5; i++) list.push({ x: 11 + i * 1.2, y: 0, z: 14, w: 1.2, d: 3, h: 0.35 * (i + 1), rot: 0 });
+        list.push({ x: 16.5, y: 0, z: 10.5, w: 3, d: 10, h: 1.75, rot: 0 });
+        return list;
+    },
+    Maze: () => {
+        const rng = mulberry32(presetSeed++);
+        // as many 4.5 m cells as fit on the map
+        const cell = 4.5;
+        const n = Math.max(2, Math.floor((settings.world.size - 4) / cell));
+        const start = -(n * cell) / 2;
+        const right = Array.from({ length: n }, () => Array(n).fill(true));
+        const down = Array.from({ length: n }, () => Array(n).fill(true));
+        const visited = Array.from({ length: n }, () => Array(n).fill(false));
+        const stack = [[0, 0]];
+        visited[0][0] = true;
+        while (stack.length > 0) {
+            const [i, j] = stack[stack.length - 1];
+            const options = [
+                [i + 1, j],
+                [i - 1, j],
+                [i, j + 1],
+                [i, j - 1],
+            ].filter(([a, b]) => a >= 0 && b >= 0 && a < n && b < n && !visited[a][b]);
+            if (options.length === 0) {
+                stack.pop();
+                continue;
+            }
+            const [a, b] = options[Math.floor(rng() * options.length)];
+            if (a > i) right[i][j] = false;
+            else if (a < i) right[a][b] = false;
+            else if (b > j) down[i][j] = false;
+            else down[a][b] = false;
+            visited[a][b] = true;
+            stack.push([a, b]);
+        }
+        const t = 0.5;
+        const h = 1.6;
+        const list = [];
+        for (let i = 0; i < n; i++) {
+            for (let j = 0; j < n; j++) {
+                if (right[i][j] && i < n - 1) list.push({ x: start + (i + 1) * cell, y: 0, z: start + (j + 0.5) * cell, w: t, d: cell + t, h, rot: 0 });
+                if (down[i][j] && j < n - 1) list.push({ x: start + (i + 0.5) * cell, y: 0, z: start + (j + 1) * cell, w: cell + t, d: t, h, rot: 0 });
+            }
+        }
+        const size = n * cell;
+        list.push({ x: 0, y: 0, z: start, w: size + t, d: t, h, rot: 0 }, { x: 0, y: 0, z: -start, w: size + t, d: t, h, rot: 0 });
+        list.push({ x: start, y: 0, z: 0, w: t, d: size + t, h, rot: 0 }, { x: -start, y: 0, z: 0, w: t, d: size + t, h, rot: 0 });
+        return list;
+    },
+    Random: () => {
+        const rng = mulberry32(presetSeed++ * 7919);
+        // same density as 36 cubes on the 40 m map
+        const count = Math.min(400, Math.round(36 * (settings.world.size / BASE_WORLD_SIZE) ** 2));
+        const spread = Math.max(1, half() - 3);
+        return Array.from({ length: count }, () => ({
+            x: Math.round((rng() * 2 - 1) * spread * 2) / 2,
+            y: 0,
+            z: Math.round((rng() * 2 - 1) * spread * 2) / 2,
+            w: 1 + Math.round(rng() * 6) / 2,
+            d: 1 + Math.round(rng() * 6) / 2,
+            h: 0.8 + Math.round(rng() * 6) / 2,
+            rot: Math.round(rng() * 6) * 15,
+        }));
+    },
+    Steps: () => {
+        // steps of increasing height: which ones are climbable depends on the climb height
+        const list = [];
+        for (let i = 0; i < 8; i++) list.push({ x: -14 + i * 1.5, y: 0, z: 0, w: 1.5, d: 8, h: 0.25 * (i + 1), rot: 0 });
+        list.push({ x: 2, y: 0, z: 0, w: 4, d: 8, h: 2, rot: 0 });
+        // ramps of stacked slabs, tilted cubes are not supported so use small steps
+        for (let i = 0; i < 10; i++) list.push({ x: 8 + i * 0.8, y: 0, z: -10, w: 0.8, d: 4, h: 0.2 * (i + 1), rot: 0 });
+        return list;
+    },
+    Clear: () => [],
+};
+
+/* ------------------------------------------------------------- navmesh */
+
+let navMesh = null;
+let crowd = null;
+let lastBuildMs = 0;
+let lastPolyCount = 0;
+
+const buildInputMesh = () => {
+    const positions = [];
+    const indices = [];
+    const v = new THREE.Vector3();
+    const add = (geometry, matrix) => {
+        const position = geometry.attributes.position;
+        const index = geometry.index;
+        const base = positions.length / 3;
+        for (let i = 0; i < position.count; i++) {
+            v.fromBufferAttribute(position, i).applyMatrix4(matrix);
+            positions.push(v.x, v.y, v.z);
+        }
+        for (let i = 0; i < index.count; i++) indices.push(base + index.getX(i));
+    };
+    ground.updateMatrixWorld();
+    add(ground.geometry, ground.matrixWorld);
+    for (const mesh of cubeGroup.children) add(cubeGeometry, mesh.matrixWorld);
+    return { positions, indices };
+};
+
+const navMeshOptions = () => {
+    const n = settings.nav;
+    const walkableRadiusVoxels = Math.ceil(n.radius / n.cellSize);
+    const options = {
+        cellSize: n.cellSize,
+        cellHeight: n.cellHeight,
+        walkableRadiusWorld: n.radius,
+        walkableRadiusVoxels,
+        walkableClimbWorld: n.climb,
+        walkableClimbVoxels: Math.ceil(n.climb / n.cellHeight),
+        walkableHeightWorld: n.height,
+        walkableHeightVoxels: Math.ceil(n.height / n.cellHeight),
+        walkableSlopeAngleDegrees: n.slope,
+        borderSize: 0,
+        minRegionArea: 8,
+        mergeRegionArea: 20,
+        maxSimplificationError: 1.3,
+        maxEdgeLength: 12,
+        maxVerticesPerPoly: 6,
+        detailSampleDistance: n.cellSize * 6,
+        detailSampleMaxError: n.cellHeight,
+    };
+    if (n.tiled) {
+        options.tileSizeVoxels = 64;
+        options.tileSizeWorld = 64 * n.cellSize;
+        options.borderSize = walkableRadiusVoxels + 3;
+    }
+    return options;
+};
+
+const hashColor = (index, saturation, lightness) =>
+    new THREE.Color().setHSL(((index * 0.618033988749895) % 1 + 1) % 1, saturation, lightness);
+
+const rebuildNavMeshVisual = () => {
+    for (const child of navGroup.children) child.geometry.dispose();
+    navGroup.clear();
+    if (!navMesh) return;
+
+    const triPositions = [];
+    const triColors = [];
+    const boundary = [];
+    const inner = [];
+    let polyCount = 0;
+    for (const tile of navMesh.exportGeometry()) {
+        const vertex = (p, vi, out) => {
+            const vertCount = tile.polyVertCount[p];
+            if (vi < vertCount) {
+                const index = tile.polyVerts[tile.polyVertBase[p] + vi] * 3;
+                out.push(tile.vertices[index], tile.vertices[index + 1], tile.vertices[index + 2]);
+            } else {
+                const index = (tile.detailMeshes[p * 4] + vi - vertCount) * 3;
+                out.push(tile.detailVertices[index], tile.detailVertices[index + 1], tile.detailVertices[index + 2]);
+            }
+        };
+        for (let p = 0; p < tile.polyVertCount.length; p++, polyCount++) {
+            const color = hashColor(polyCount, 0.45, 0.55);
+            const trianglesBase = tile.detailMeshes[p * 4 + 1];
+            const trianglesCount = tile.detailMeshes[p * 4 + 3];
+            for (let t = 0; t < trianglesCount; t++) {
+                const tri = (trianglesBase + t) * 4;
+                for (let k = 0; k < 3; k++) {
+                    vertex(p, tile.detailTriangles[tri + k], triPositions);
+                    triColors.push(color.r, color.g, color.b);
+                }
+            }
+            const base = tile.polyVertBase[p];
+            const count = tile.polyVertCount[p];
+            for (let j = 0; j < count; j++) {
+                const target = tile.polyNeis[base + j] === 0 ? boundary : inner;
+                vertex(p, j, target);
+                vertex(p, (j + 1) % count, target);
+            }
+        }
+    }
+    lastPolyCount = polyCount;
+
+    const lift = (array) => {
+        for (let i = 1; i < array.length; i += 3) array[i] += 0.04;
+        return new THREE.Float32BufferAttribute(array, 3);
+    };
+    const triGeometry = new THREE.BufferGeometry();
+    triGeometry.setAttribute('position', lift(triPositions));
+    triGeometry.setAttribute('color', new THREE.Float32BufferAttribute(triColors, 3));
+    navGroup.add(
+        new THREE.Mesh(triGeometry, new THREE.MeshBasicMaterial({ vertexColors: true, transparent: true, opacity: 0.42, depthWrite: false })),
+    );
+    const lines = (array, color) => {
+        const geometry = new THREE.BufferGeometry();
+        geometry.setAttribute('position', lift(array));
+        return new THREE.LineSegments(geometry, new THREE.LineBasicMaterial({ color, transparent: true, opacity: 0.9 }));
+    };
+    navGroup.add(lines(inner, 0x2a6f97), lines(boundary, 0x5ad1ff));
+    navGroup.visible = settings.nav.show;
+};
+
+/* --------------------------------------------------------------- agents */
+
+/** { id, color, target: [x, y, z] | null, prev, heading, state, targetState, reached } */
+let agents = [];
+const agentsById = new Map();
+let selectedId = -1;
+
+const QUALITY = {
+    low: { velBias: 0.5, adaptiveDivs: 5, adaptiveRings: 2, adaptiveDepth: 1 },
+    medium: { velBias: 0.5, adaptiveDivs: 5, adaptiveRings: 2, adaptiveDepth: 2 },
+    default: {},
+    high: { velBias: 0.5, adaptiveDivs: 7, adaptiveRings: 3, adaptiveDepth: 3 },
+};
+
+const agentParams = () => {
+    const a = settings.agent;
+    const f = nc.CrowdUpdateFlags;
+    let updateFlags = 0;
+    if (a.anticipateTurns) updateFlags |= f.ANTICIPATE_TURNS;
+    if (a.obstacleAvoidance) updateFlags |= f.OBSTACLE_AVOIDANCE;
+    if (a.separation) updateFlags |= f.SEPARATION;
+    if (a.optimizeVis) updateFlags |= f.OPTIMIZE_VIS;
+    if (a.optimizeTopo) updateFlags |= f.OPTIMIZE_TOPO;
+    return {
+        radius: a.radius,
+        height: a.height,
+        maxAcceleration: a.maxAcceleration,
+        maxSpeed: a.maxSpeed,
+        collisionQueryRange: a.collisionQueryRange,
+        separationWeight: a.separationWeight,
+        updateFlags,
+        obstacleAvoidance: { ...nc.DEFAULT_OBSTACLE_AVOIDANCE_PARAMS, ...QUALITY[a.quality] },
+    };
+};
+
+const createCrowd = () => nc.createCrowd(settings.agent.radius, { agentPlacementHalfExtents: [2, 4, 2] });
+
+const registerAgent = (id, target = null) => {
+    const record = { id, color: hashColor(agents.length * 3 + 1, 0.7, 0.6), target, prev: null, heading: 0, state: 1, targetState: 0, reached: false };
+    agents.push(record);
+    agentsById.set(id, record);
+    return record;
+};
+
+const addAgentAt = (point) => {
+    const nearest = navMesh?.findNearestPoly(point, [1, 2, 1]);
+    if (!nearest) return null;
+    return registerAgent(crowd.addAgent(navMesh, nearest.point, agentParams()));
+};
+
+const addRandomAgents = (count) => {
+    let added = 0;
+    for (let attempt = 0; attempt < count * 20 && added < count; attempt++) {
+        const range = Math.max(0.5, half() - 1);
+        const point = [(Math.random() * 2 - 1) * range, 0, (Math.random() * 2 - 1) * range];
+        const nearest = navMesh.findNearestPoly(point, [0.5, 20, 0.5]);
+        if (!nearest) continue;
+        registerAgent(crowd.addAgent(navMesh, nearest.point, agentParams()));
+        added++;
+    }
+    return added;
+};
+
+const clearAgents = () => {
+    for (const record of agents) crowd.removeAgent(record.id);
+    agents = [];
+    agentsById.clear();
+    selectedId = -1;
+    rebuildMarkers();
+};
+
+const applyAgentParams = () => {
+    const params = agentParams();
+    for (const record of agents) crowd.setAgentParams(record.id, params);
+    rebuildCapsules(capsuleCapacity);
+    save();
+};
+
+const setTarget = (point) => {
+    const nearest = navMesh?.findNearestPoly(point, [1, 2, 1]);
+    if (!nearest) {
+        flashHint('No walkable area here');
+        return false;
+    }
+    const selected = agentsById.get(selectedId);
+    const targets = settings.sim.onlySelected && selected ? [selected] : agents;
+    for (const record of targets) {
+        if (crowd.requestMoveTarget(record.id, nearest.ref, nearest.point)) record.target = nearest.point;
+    }
+    rebuildMarkers();
+    return true;
+};
+
+/** true when the map or navmesh settings changed since the last generation */
+let navMeshDirty = false;
+
+/** called after every map / navmesh setting change; generation happens on the "Generate nav mesh" button */
+const markNavMeshDirty = () => {
+    navMeshDirty = true;
+    updateGenerateButton();
+    if (settings.nav.auto) scheduleRebuild();
+};
+
+/** regenerates the navmesh and recreates the crowd, keeping agent positions and targets */
+const rebuildNavMesh = () => {
+    const input = buildInputMesh();
+    const options = navMeshOptions();
+    const start = performance.now();
+    const next = settings.nav.tiled
+        ? nc.generateTiledNavMesh(input.positions, input.indices, options)
+        : nc.generateSoloNavMesh(input.positions, input.indices, options);
+    lastBuildMs = performance.now() - start;
+
+    const log = nc.lastBuildLog.filter((line) => line.startsWith('error') || line.startsWith('warn'));
+    document.getElementById('log').textContent = log.slice(0, 6).join('\n');
+    if (!next) {
+        updateGenerateButton();
+        flashHint('Nav mesh generation failed, see the log on the right');
+        return;
+    }
+    navMeshDirty = false;
+    updateGenerateButton();
+
+    // positions are clamped onto the map, which may just have shrunk
+    const limit = Math.max(0, half() - 0.3);
+    const carried = agents.map((record) => {
+        const position = crowd?.getAgent(record.id)?.position;
+        if (position) {
+            position[0] = THREE.MathUtils.clamp(position[0], -limit, limit);
+            position[2] = THREE.MathUtils.clamp(position[2], -limit, limit);
+        }
+        return { record, position };
+    });
+    crowd?.destroy();
+    navMesh?.destroy();
+    navMesh = next;
+    crowd = createCrowd();
+
+    const previousSelection = agentsById.get(selectedId);
+    agents = [];
+    agentsById.clear();
+    selectedId = -1;
+    const params = agentParams();
+    for (const { record, position } of carried) {
+        if (!position) continue;
+        const id = crowd.addAgent(navMesh, position, params);
+        const moved = registerAgent(id, null);
+        moved.color = record.color;
+        moved.heading = record.heading;
+        if (record === previousSelection) selectedId = id;
+        if (record.target) {
+            const nearest = navMesh.findNearestPoly(record.target, [2, 4, 2]);
+            if (nearest && crowd.requestMoveTarget(id, nearest.ref, nearest.point)) moved.target = nearest.point;
+        }
+    }
+    rebuildNavMeshVisual();
+    rebuildMarkers();
+};
+
+let rebuildTimer = 0;
+const scheduleRebuild = () => {
+    clearTimeout(rebuildTimer);
+    rebuildTimer = setTimeout(rebuildNavMesh, 120);
+};
+
+/** the button shows "Generating…" for one frame, since generation blocks the page */
+const requestRebuild = () => {
+    clearTimeout(rebuildTimer);
+    if (generateButton) generateButton.textContent = 'Generating…';
+    rebuildTimer = setTimeout(rebuildNavMesh, 20);
+};
+
+/* ------------------------------------------------------- agent visuals */
+
+const capsuleMaterial = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.55 });
+const noseMaterial = new THREE.MeshStandardMaterial({ color: 0x20242c, roughness: 0.5 });
+let capsules = null;
+let noses = null;
+let capsuleCapacity = 0;
+
+const rebuildCapsules = (capacity) => {
+    for (const mesh of [capsules, noses]) {
+        if (!mesh) continue;
+        scene.remove(mesh);
+        mesh.geometry.dispose();
+        mesh.dispose();
+    }
+    const { radius, height } = settings.agent;
+    const capsuleGeometry = new THREE.CapsuleGeometry(radius, Math.max(0.01, height - 2 * radius), 6, 16).translate(0, height / 2, 0);
+    // small wedge in front of the face that shows the walking direction
+    const noseGeometry = new THREE.ConeGeometry(radius * 0.32, radius * 0.7, 10)
+        .rotateX(Math.PI / 2)
+        .translate(0, height * 0.78, radius * 0.95);
+    capsuleCapacity = Math.max(64, capacity);
+    capsules = new THREE.InstancedMesh(capsuleGeometry, capsuleMaterial, capsuleCapacity);
+    noses = new THREE.InstancedMesh(noseGeometry, noseMaterial, capsuleCapacity);
+    for (const mesh of [capsules, noses]) {
+        mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+        mesh.castShadow = true;
+        mesh.count = 0;
+        mesh.frustumCulled = false;
+        scene.add(mesh);
+    }
+};
+rebuildCapsules(64);
+
+let positionBuffer = new Float64Array(0);
+let idBuffer = new Int32Array(0);
+let agentCount = 0;
+const tmpMatrix = new THREE.Matrix4();
+const tmpQuaternion = new THREE.Quaternion();
+const tmpPosition = new THREE.Vector3();
+const unitScale = new THREE.Vector3(1, 1, 1);
+const up = new THREE.Vector3(0, 1, 0);
+const invalidColor = new THREE.Color(0xff4d4f);
+const selectedColor = new THREE.Color(0xffffff);
+
+const updateAgentVisuals = (dt) => {
+    agentCount = crowd ? crowd.agentCount : 0;
+    if (agentCount > capsuleCapacity) rebuildCapsules(agentCount * 2);
+    if (positionBuffer.length < agentCount * 3) {
+        positionBuffer = new Float64Array(agentCount * 6);
+        idBuffer = new Int32Array(agentCount * 2);
+    }
+    if (agentCount > 0) crowd.copyPositions(positionBuffer, idBuffer);
+
+    for (let slot = 0; slot < agentCount; slot++) {
+        const record = agentsById.get(idBuffer[slot]);
+        const x = positionBuffer[slot * 3];
+        const y = positionBuffer[slot * 3 + 1];
+        const z = positionBuffer[slot * 3 + 2];
+        if (record.prev && dt > 0) {
+            const vx = (x - record.prev[0]) / dt;
+            const vz = (z - record.prev[2]) / dt;
+            if (vx * vx + vz * vz > 0.04) record.heading = Math.atan2(vx, vz);
+        }
+        record.prev = [x, y, z];
+
+        tmpQuaternion.setFromAxisAngle(up, record.heading);
+        tmpMatrix.compose(tmpPosition.set(x, y, z), tmpQuaternion, unitScale);
+        capsules.setMatrixAt(slot, tmpMatrix);
+        noses.setMatrixAt(slot, tmpMatrix);
+        const color = record.id === selectedId ? selectedColor : record.state === nc.AgentState.INVALID ? invalidColor : record.color;
+        capsules.setColorAt(slot, color);
+    }
+    for (const mesh of [capsules, noses]) {
+        mesh.count = agentCount;
+        mesh.instanceMatrix.needsUpdate = true;
+        if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
+    }
+};
+
+const updatePaths = () => {
+    const segments = [];
+    if (settings.sim.showPaths && crowd) {
+        const list = settings.sim.onlySelected && agentsById.has(selectedId) ? [agentsById.get(selectedId)] : agents;
+        for (const record of list) {
+            if (!record.prev || record.reached || record.targetState !== nc.AgentTargetState.VALID) continue;
+            let previous = record.prev;
+            for (const corner of crowd.getAgentCorners(record.id)) {
+                segments.push(previous[0], previous[1] + 0.12, previous[2], corner.position[0], corner.position[1] + 0.12, corner.position[2]);
+                previous = corner.position;
+            }
+        }
+    }
+    if (segments.length > pathCapacity) {
+        pathCapacity = segments.length * 2;
+        pathGeometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(pathCapacity), 3).setUsage(THREE.DynamicDrawUsage));
+    }
+    if (pathCapacity > 0) {
+        pathGeometry.attributes.position.array.set(segments);
+        pathGeometry.attributes.position.needsUpdate = true;
+    }
+    pathGeometry.setDrawRange(0, segments.length / 3);
+};
+
+const rebuildMarkers = () => {
+    for (const child of markerGroup.children) child.geometry?.dispose();
+    markerGroup.clear();
+    const seen = new Set();
+    for (const record of agents) {
+        if (!record.target) continue;
+        const key = record.target.map((value) => value.toFixed(3)).join(',');
+        if (seen.has(key)) continue;
+        seen.add(key);
+        const ring = new THREE.Mesh(
+            new THREE.RingGeometry(0.35, 0.6, 32).rotateX(-Math.PI / 2),
+            new THREE.MeshBasicMaterial({ color: 0xffd166, side: THREE.DoubleSide }),
+        );
+        ring.position.set(record.target[0], record.target[1] + 0.06, record.target[2]);
+        const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.04, 0.04, 2.2, 8), new THREE.MeshBasicMaterial({ color: 0xffd166 }));
+        pole.position.set(record.target[0], record.target[1] + 1.1, record.target[2]);
+        markerGroup.add(ring, pole);
+    }
+};
+
+/** refreshes per-agent state from snapshots; a few times per second is enough for colours and stats */
+const stateCounts = { walking: 0, arrived: 0, waiting: 0, idle: 0, invalid: 0 };
+const refreshAgentStates = () => {
+    for (const key of Object.keys(stateCounts)) stateCounts[key] = 0;
+    const T = nc.AgentTargetState;
+    for (const record of agents) {
+        const snapshot = crowd.getAgent(record.id);
+        if (!snapshot) continue;
+        record.state = snapshot.state;
+        record.targetState = snapshot.targetState;
+        record.reached = snapshot.targetReached;
+        if (snapshot.state === nc.AgentState.INVALID) stateCounts.invalid++;
+        else if (snapshot.targetReached) stateCounts.arrived++;
+        else if (snapshot.targetState === T.VALID || snapshot.targetState === T.VELOCITY) stateCounts.walking++;
+        else if (snapshot.targetState === T.NONE || snapshot.targetState === T.FAILED) stateCounts.idle++;
+        else stateCounts.waiting++;
+    }
+    const info = document.getElementById('selection');
+    const selected = selectedId >= 0 ? crowd.getAgent(selectedId) : null;
+    if (!selected) {
+        info.textContent = 'Click an agent in Select mode to see its state';
+        return;
+    }
+    const stateName = Object.keys(nc.AgentState).find((key) => nc.AgentState[key] === selected.state);
+    const targetName = Object.keys(nc.AgentTargetState).find((key) => nc.AgentTargetState[key] === selected.targetState);
+    const speed = Math.hypot(selected.velocity[0], selected.velocity[2]);
+    info.textContent = [
+        `id            ${selected.id}`,
+        `state         ${stateName}`,
+        `targetState   ${targetName}`,
+        `targetReached ${selected.targetReached ? 'yes' : 'no'}${selected.targetPathIsPartial ? ' (partial path)' : ''}`,
+        `speed         ${speed.toFixed(2)} / ${selected.maxSpeed.toFixed(2)}`,
+        `corridor len  ${crowd.getAgentPath(selectedId).length}`,
+        `neighbours    ${crowd.getAgentNeighbors(selectedId).length}`,
+        `position      ${selected.position.map((value) => value.toFixed(2)).join(', ')}`,
+    ].join('\n');
+};
+
+/* ---------------------------------------------------------- picking */
+
+const raycaster = new THREE.Raycaster();
+const pointer = new THREE.Vector2();
+
+const raycastWorld = (event) => {
+    const rect = renderer.domElement.getBoundingClientRect();
+    pointer.set(((event.clientX - rect.left) / rect.width) * 2 - 1, -((event.clientY - rect.top) / rect.height) * 2 + 1);
+    raycaster.setFromCamera(pointer, camera);
+    return raycaster.intersectObjects([ground, ...cubeGroup.children], false)[0] ?? null;
+};
+
+const pickAgent = (event) => {
+    if (!capsules || agentCount === 0) return -1;
+    raycastWorld(event);
+    capsules.computeBoundingSphere();
+    const hit = raycaster.intersectObject(capsules, false)[0];
+    return hit ? idBuffer[hit.instanceId] : -1;
+};
+
+const snap = (value) => (settings.cube.snap > 0 ? Math.round(value / settings.cube.snap) * settings.cube.snap : value);
+
+const updateGhost = (hit) => {
+    ghost.visible = false;
+    ghostCube = null;
+    if (!hit || settings.mode !== 'place') return;
+    const c = settings.cube;
+    const normal = hit.face.normal.clone().transformDirection(hit.object.matrixWorld);
+    let { x, z } = hit.point;
+    let y = hit.point.y;
+    if (normal.y < 0.5) {
+        // side face: put the new cube next to the hit one, on the same base
+        x += normal.x * c.w * 0.5;
+        z += normal.z * c.d * 0.5;
+        y = cubes[hit.object.userData.index]?.y ?? 0;
+    }
+    x = THREE.MathUtils.clamp(snap(x), -half(), half());
+    z = THREE.MathUtils.clamp(snap(z), -half(), half());
+    ghostCube = { x, y, z, w: c.w, d: c.d, h: c.h, rot: c.rot };
+    ghost.position.set(x, y, z);
+    ghost.rotation.y = THREE.MathUtils.degToRad(c.rot);
+    ghost.scale.set(c.w, c.h, c.d);
+    ghost.visible = true;
+};
+
+let hovered = null;
+const setHovered = (mesh) => {
+    if (hovered) hovered.material = cubeMaterial;
+    hovered = mesh;
+    if (hovered) hovered.material = cubeHoverMaterial;
+};
+
+/* ------------------------------------------------- drawing and editing */
+
+const groundPlane = new THREE.Plane();
+const planeHit = new THREE.Vector3();
+
+/** where the pointer ray crosses the horizontal plane at height y */
+const pointOnPlane = (event, y) => {
+    raycastWorld(event);
+    groundPlane.set(up, -y);
+    return raycaster.ray.intersectPlane(groundPlane, planeHit) ? planeHit.clone() : null;
+};
+
+/**
+ * The box spanned by dragging from `start` to `end` on its base plane, in the frame
+ * of the current rotation. A drag along one axis only keeps the slider size on the
+ * other axis, so a straight drag draws a wall.
+ */
+const boxFromDrag = (start, end, baseY) => {
+    const c = settings.cube;
+    const theta = THREE.MathUtils.degToRad(c.rot);
+    const cos = Math.cos(theta);
+    const sin = Math.sin(theta);
+    const dx = end.x - start.x;
+    const dz = end.z - start.z;
+    // world -> local for an object rotated by theta about y
+    const lx = snap(dx * cos - dz * sin);
+    const lz = snap(dx * sin + dz * cos);
+    const minimum = 0.25;
+    let w = Math.abs(lx);
+    let d = Math.abs(lz);
+    let cx = lx / 2;
+    let cz = lz / 2;
+    if (w < minimum) {
+        w = c.w;
+        cx = 0;
+    }
+    if (d < minimum) {
+        d = c.d;
+        cz = 0;
+    }
+    const x = THREE.MathUtils.clamp(start.x + cx * cos + cz * sin, -half(), half());
+    const z = THREE.MathUtils.clamp(start.z - cx * sin + cz * cos, -half(), half());
+    return { x, y: baseY, z, w, d, h: c.h, rot: c.rot };
+};
+
+const showGhost = (cube) => {
+    ghostCube = cube;
+    ghost.position.set(cube.x, cube.y, cube.z);
+    ghost.rotation.y = THREE.MathUtils.degToRad(cube.rot);
+    ghost.scale.set(cube.w, cube.h, cube.d);
+    ghost.visible = true;
+};
+
+const cubeLabel = (cube) => `width ${cube.w.toFixed(2)}  depth ${cube.d.toFixed(2)}  height ${cube.h.toFixed(2)}  rotation ${cube.rot}°`;
+const editHint = () => `Cube #${editIndex}: ${cubeLabel(cubes[editIndex])}. Drag to move, use the sliders on the right to resize, Delete removes it, click the ground to deselect.`;
+
+/** selects a cube for editing and loads its size into the width/depth/height/rotation sliders */
+let editHistoryPushed = false;
+const selectCube = (index) => {
+    editIndex = index;
+    editHistoryPushed = false;
+    const cube = cubes[index];
+    Object.assign(settings.cube, { w: cube.w, d: cube.d, h: cube.h, rot: cube.rot });
+    for (const refresh of controlsByKey) refresh();
+    hint.textContent = editHint();
+    syncCubeMeshes();
+};
+
+/** applies the width/depth/height/rotation sliders to the edited cube; outside the edit mode they only set the size of new cubes */
+const onCubeSizeChanged = () => {
+    save();
+    const cube = cubes[editIndex];
+    if (settings.mode !== 'edit' || !cube) return;
+    if (!editHistoryPushed) {
+        pushHistory();
+        editHistoryPushed = true;
+    }
+    Object.assign(cube, { w: settings.cube.w, d: settings.cube.d, h: settings.cube.h, rot: settings.cube.rot });
+    syncCubeMeshes();
+    hint.textContent = editHint();
+    save();
+    markNavMeshDirty();
+};
+
+/** a left-button gesture that is not a camera drag: drawing a cube or moving one */
+let gesture = null;
+let pointerDown = null;
+
+// capture phase, so this runs before OrbitControls and can keep it from rotating the camera
+renderer.domElement.addEventListener(
+    'pointerdown',
+    (event) => {
+        pointerDown = { x: event.clientX, y: event.clientY, button: event.button };
+        if (event.button !== 0) return;
+        const hit = raycastWorld(event);
+        if (!hit) return;
+
+        if (settings.mode === 'place') {
+            updateGhost(hit);
+            if (!ghostCube) return;
+            const start = hit.point.clone();
+            start.x = snap(start.x);
+            start.z = snap(start.z);
+            gesture = { kind: 'draw', clickCube: ghostCube, start, baseY: ghostCube.y, dragging: false };
+        } else if (settings.mode === 'edit' && hit.object !== ground) {
+            const index = hit.object.userData.index;
+            if (index !== editIndex) selectCube(index);
+            const cube = cubes[index];
+            const start = pointOnPlane(event, cube.y);
+            if (!start) return;
+            gesture = { kind: 'move', index, offsetX: cube.x - start.x, offsetZ: cube.z - start.z, moved: false };
+        } else {
+            return;
+        }
+        controls.enabled = false;
+        renderer.domElement.setPointerCapture(event.pointerId);
+    },
+    { capture: true },
+);
+
+renderer.domElement.addEventListener('pointermove', (event) => {
+    const dragged = pointerDown !== null && Math.hypot(event.clientX - pointerDown.x, event.clientY - pointerDown.y) > 5;
+
+    if (gesture?.kind === 'draw') {
+        const end = pointOnPlane(event, gesture.baseY);
+        if (dragged && end) {
+            gesture.dragging = true;
+            showGhost(boxFromDrag(gesture.start, end, gesture.baseY));
+            hint.textContent = `Release to place: ${cubeLabel(ghostCube)}`;
+        }
+        return;
+    }
+
+    if (gesture?.kind === 'move') {
+        const cube = cubes[gesture.index];
+        const point = pointOnPlane(event, cube.y);
+        if (!dragged || !point) return;
+        if (!gesture.moved) {
+            pushHistory();
+            gesture.moved = true;
+        }
+        cube.x = THREE.MathUtils.clamp(snap(point.x + gesture.offsetX), -half(), half());
+        cube.z = THREE.MathUtils.clamp(snap(point.z + gesture.offsetZ), -half(), half());
+        const mesh = cubeGroup.children.find((child) => child.userData.index === gesture.index);
+        mesh?.position.set(cube.x, cube.y, cube.z);
+        mesh?.updateMatrixWorld(true);
+        return;
+    }
+
+    const hit = raycastWorld(event);
+    updateGhost(hit);
+    setHovered(settings.mode === 'erase' && hit && hit.object !== ground ? hit.object : null);
+});
+
+const endGesture = (event) => {
+    if (!gesture) return false;
+    const finished = gesture;
+    gesture = null;
+    controls.enabled = true;
+    if (renderer.domElement.hasPointerCapture(event.pointerId)) renderer.domElement.releasePointerCapture(event.pointerId);
+
+    if (finished.kind === 'draw') {
+        const cube = finished.dragging ? ghostCube : finished.clickCube;
+        if (cube) editCubes(() => cubes.push(cube));
+        setMode('place');
+    } else if (finished.moved) {
+        syncCubeMeshes();
+        hint.textContent = editHint();
+        save();
+        markNavMeshDirty();
+    }
+    return true;
+};
+
+renderer.domElement.addEventListener('pointerup', (event) => {
+    if (endGesture(event)) {
+        pointerDown = null;
+        return;
+    }
+    if (!pointerDown || pointerDown.button !== 0) return;
+    const moved = Math.hypot(event.clientX - pointerDown.x, event.clientY - pointerDown.y);
+    pointerDown = null;
+    if (moved > 5) return; // orbit drag, not a click
+    handleClick(event);
+});
+renderer.domElement.addEventListener('pointercancel', (event) => {
+    endGesture(event);
+    pointerDown = null;
+});
+
+const handleClick = (event) => {
+    if (!navMesh) return;
+    if (settings.mode === 'select') {
+        selectedId = pickAgent(event);
+        refreshAgentStates();
+        return;
+    }
+    const hit = raycastWorld(event);
+    if (!hit) return;
+    switch (settings.mode) {
+        case 'target':
+            setTarget(hit.point.toArray());
+            break;
+        case 'agent': {
+            // shift-click drops a small group
+            const offsets = event.shiftKey ? [-1, 0, 1].flatMap((dx) => [-1, 0, 1].map((dz) => [dx, dz])) : [[0, 0]];
+            const spacing = settings.agent.radius * 2.6;
+            let added = 0;
+            for (const [dx, dz] of offsets) {
+                if (addAgentAt([hit.point.x + dx * spacing, hit.point.y, hit.point.z + dz * spacing])) added++;
+            }
+            if (added === 0) flashHint('No walkable area here');
+            break;
+        }
+        case 'edit':
+            // clicks on cubes start a move gesture, so this is a click on the ground
+            if (hit.object === ground) setMode('edit');
+            break;
+        case 'erase':
+            if (hit.object !== ground) {
+                const index = hit.object.userData.index;
+                setHovered(null);
+                editCubes(() => cubes.splice(index, 1));
+            }
+            break;
+    }
+};
+
+/* --------------------------------------------------------------- UI */
+
+const MODES = [
+    ['target', 'Set target', '1', 'Left-click the ground or a cube top to set the target; with "Control selected agent only" checked, only the selected agent moves. Drag to orbit, right-drag to pan, wheel to zoom.'],
+    ['agent', 'Add agent', '2', 'Left-click to add one agent, Shift+left-click to add a 3×3 group.'],
+    ['place', 'Place cube', '3', 'Left-click to place a cube, or hold the left button and drag to draw a rectangular cube (drag along one direction only to draw a wall). Click a cube top to stack on it. R rotates by 15°, Ctrl+Z undoes. In this mode right-drag orbits and middle-drag pans.'],
+    ['edit', 'Edit cube', '4', 'Left-click a cube to select it, drag to move it, use the Width/Depth/Height/Rotation sliders on the right to resize, Delete removes it, click the ground to deselect.'],
+    ['erase', 'Delete cube', '5', 'Left-click a cube to delete it. Ctrl+Z undoes.'],
+    ['select', 'Select agent', '6', 'Left-click an agent to see its state, click empty space to deselect.'],
+];
+
+const element = (tag, className, text) => {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined) node.textContent = text;
+    return node;
+};
+const toolbar = document.getElementById('toolbar');
+const hint = document.getElementById('hint');
+const modeButtons = new Map();
+const setMode = (mode) => {
+    settings.mode = mode;
+    for (const [key, button] of modeButtons) button.classList.toggle('active', key === mode);
+    hint.textContent = MODES.find(([key]) => key === mode)[3];
+    hint.classList.remove('flash');
+    ghost.visible = false;
+    setHovered(null);
+    // drawing takes the left button, so the camera rotates with the right one
+    controls.mouseButtons =
+        mode === 'place'
+            ? { LEFT: THREE.MOUSE.ROTATE, MIDDLE: THREE.MOUSE.PAN, RIGHT: THREE.MOUSE.ROTATE }
+            : { LEFT: THREE.MOUSE.ROTATE, MIDDLE: THREE.MOUSE.DOLLY, RIGHT: THREE.MOUSE.PAN };
+    if (editIndex >= 0) {
+        editIndex = -1;
+        syncCubeMeshes();
+    }
+};
+for (const [key, label, shortcut] of MODES) {
+    const button = document.createElement('button');
+    button.innerHTML = `${label}<kbd>${shortcut}</kbd>`;
+    button.addEventListener('click', () => setMode(key));
+    toolbar.append(button);
+    modeButtons.set(key, button);
+}
+toolbar.append(element('span', 'separator'));
+const generateButton = document.createElement('button');
+generateButton.className = 'generate';
+generateButton.addEventListener('click', () => requestRebuild());
+toolbar.append(generateButton);
+
+function updateGenerateButton() {
+    generateButton.classList.toggle('dirty', navMeshDirty);
+    generateButton.innerHTML = `${navMeshDirty ? '● Nav mesh is stale, click to generate' : 'Generate nav mesh'}<kbd>G</kbd>`;
+}
+
+let hintTimer = 0;
+const flashHint = (text) => {
+    hint.textContent = text;
+    hint.classList.add('flash');
+    clearTimeout(hintTimer);
+    hintTimer = setTimeout(() => setMode(settings.mode), 1800);
+};
+
+const panel = document.getElementById('panel');
+const section = (title, open = true) => {
+    const details = element('details');
+    details.open = open;
+    details.append(element('summary', null, title));
+    panel.append(details);
+    return details;
+};
+const decimalsOf = (step) => (String(step).split('.')[1] ?? '').length;
+const controlsByKey = [];
+const slider = (parent, label, object, key, min, max, step, onChange, unit = '') => {
+    const row = element('label', 'row');
+    const input = Object.assign(document.createElement('input'), { type: 'range', min, max, step, value: object[key] });
+    const value = element('span', 'value');
+    const show = () => {
+        value.textContent = `${Number(object[key]).toFixed(decimalsOf(step))}${unit}`;
+    };
+    input.addEventListener('input', () => {
+        object[key] = Number(input.value);
+        show();
+        onChange?.();
+    });
+    show();
+    row.append(element('span', 'name', label), input, value);
+    parent.append(row);
+    controlsByKey.push(() => {
+        input.value = object[key];
+        show();
+    });
+};
+const checkbox = (parent, label, object, key, onChange) => {
+    const row = element('label', 'check');
+    const input = Object.assign(document.createElement('input'), { type: 'checkbox', checked: object[key] });
+    input.addEventListener('change', () => {
+        object[key] = input.checked;
+        onChange?.();
+    });
+    row.append(input, document.createTextNode(label));
+    parent.append(row);
+    controlsByKey.push(() => {
+        input.checked = object[key];
+    });
+};
+const select = (parent, label, object, key, options, onChange) => {
+    const row = element('label', 'row');
+    const input = document.createElement('select');
+    for (const [value, text] of options) input.append(Object.assign(document.createElement('option'), { value, textContent: text }));
+    input.value = object[key];
+    input.addEventListener('change', () => {
+        object[key] = input.value;
+        onChange?.();
+    });
+    row.append(element('span', 'name', label), input);
+    parent.append(row);
+    controlsByKey.push(() => {
+        input.value = object[key];
+    });
+};
+const buttons = (parent, list) => {
+    const row = element('div', 'buttons');
+    for (const [text, action, title] of list) {
+        const button = element('button', null, text);
+        if (title) button.title = title;
+        button.addEventListener('click', action);
+        row.append(button);
+    }
+    parent.append(row);
+};
+
+{
+    const map = section('Map (cubes)');
+    slider(map, 'Map size', settings.world, 'size', 10, 200, 5, onWorldSizeChanged, ' m');
+    map.append(element('div', 'note', 'Cubes outside the map are hidden and ignored by the nav mesh; they come back when the map grows. Above 100 m, enable "Tiled" or raise the cell size.'));
+    map.append(element('div', 'note', 'Cube size: the default size for clicking and dragging when placing; in "Edit cube" mode it resizes the selected cube.'));
+    slider(map, 'Width (x)', settings.cube, 'w', 0.25, 40, 0.25, onCubeSizeChanged, ' m');
+    slider(map, 'Depth (z)', settings.cube, 'd', 0.25, 40, 0.25, onCubeSizeChanged, ' m');
+    slider(map, 'Height', settings.cube, 'h', 0.1, 6, 0.05, onCubeSizeChanged, ' m');
+    slider(map, 'Rotation', settings.cube, 'rot', 0, 345, 15, onCubeSizeChanged, '°');
+    slider(map, 'Grid snap', settings.cube, 'snap', 0, 2, 0.25, save, ' m');
+    map.append(element('div', 'note', 'Presets:'));
+    buttons(
+        map,
+        Object.entries(PRESETS).map(([name, build]) => [name, () => editCubes(() => (cubes = build()))]),
+    );
+    buttons(map, [['Undo (Ctrl+Z)', undo]]);
+
+    const nav = section('Nav mesh');
+    const rebuild = () => {
+        save();
+        markNavMeshDirty();
+    };
+    slider(nav, 'Cell size', settings.nav, 'cellSize', 0.1, 0.5, 0.05, rebuild, ' m');
+    slider(nav, 'Cell height', settings.nav, 'cellHeight', 0.1, 0.5, 0.05, rebuild, ' m');
+    slider(nav, 'Bake radius', settings.nav, 'radius', 0, 1.5, 0.05, rebuild, ' m');
+    slider(nav, 'Walkable height', settings.nav, 'height', 0.5, 3, 0.1, rebuild, ' m');
+    slider(nav, 'Walkable climb', settings.nav, 'climb', 0, 1.5, 0.05, rebuild, ' m');
+    slider(nav, 'Max slope', settings.nav, 'slope', 0, 85, 1, rebuild, '°');
+    checkbox(nav, 'Tiled', settings.nav, 'tiled', rebuild);
+    checkbox(nav, 'Show nav mesh', settings.nav, 'show', () => {
+        navGroup.visible = settings.nav.show;
+        save();
+    });
+    checkbox(nav, 'Auto-generate after changes', settings.nav, 'auto', () => {
+        save();
+        if (settings.nav.auto && navMeshDirty) scheduleRebuild();
+    });
+    nav.append(element('div', 'note', 'After changing the map or settings, click "Generate nav mesh" above (key G). The bake radius sets how far the nav mesh stays from walls; normally it equals the largest agent radius.'));
+    buttons(nav, [['Generate nav mesh (G)', () => requestRebuild()]]);
+    nav.append(Object.assign(element('div'), { id: 'log' }));
+
+    const agent = section('Agents');
+    slider(agent, 'Agent radius', settings.agent, 'radius', 0.1, 1.5, 0.05, applyAgentParams, ' m');
+    slider(agent, 'Agent height', settings.agent, 'height', 0.5, 3, 0.1, applyAgentParams, ' m');
+    slider(agent, 'Max speed', settings.agent, 'maxSpeed', 0.5, 10, 0.1, applyAgentParams, ' m/s');
+    slider(agent, 'Max acceleration', settings.agent, 'maxAcceleration', 0.5, 40, 0.5, applyAgentParams);
+    slider(agent, 'Collision query range', settings.agent, 'collisionQueryRange', 0.5, 10, 0.1, applyAgentParams, ' m');
+    slider(agent, 'Separation weight', settings.agent, 'separationWeight', 0, 10, 0.1, applyAgentParams);
+    checkbox(agent, 'Anticipate turns ANTICIPATE_TURNS', settings.agent, 'anticipateTurns', applyAgentParams);
+    checkbox(agent, 'Obstacle avoidance OBSTACLE_AVOIDANCE', settings.agent, 'obstacleAvoidance', applyAgentParams);
+    checkbox(agent, 'Separation SEPARATION', settings.agent, 'separation', applyAgentParams);
+    checkbox(agent, 'Visibility optimization OPTIMIZE_VIS', settings.agent, 'optimizeVis', applyAgentParams);
+    checkbox(agent, 'Topology optimization OPTIMIZE_TOPO', settings.agent, 'optimizeTopo', applyAgentParams);
+    select(
+        agent,
+        'Avoidance quality',
+        settings.agent,
+        'quality',
+        [
+            ['low', 'Low'],
+            ['medium', 'Medium'],
+            ['default', 'Standard (default)'],
+            ['high', 'High'],
+        ],
+        applyAgentParams,
+    );
+    agent.append(element('div', 'note', 'Changes apply to all agents immediately.'));
+    slider(agent, 'Batch size', settings.agent, 'spawnCount', 1, 500, 1, save);
+    buttons(agent, [
+        ['Add random', () => addRandomAgents(settings.agent.spawnCount)],
+        ['Clear agents', clearAgents],
+    ]);
+
+    const sim = section('Simulation');
+    buttons(sim, [
+        [
+            'Pause / resume (Space)',
+            () => {
+                settings.sim.paused = !settings.sim.paused;
+            },
+        ],
+        ['Step', () => (stepRequested = true)],
+    ]);
+    slider(sim, 'Time scale', settings.sim, 'speed', 0.25, 4, 0.25, null, '×');
+    checkbox(sim, 'Show paths', settings.sim, 'showPaths');
+    checkbox(sim, 'Control selected agent only', settings.sim, 'onlySelected');
+
+    const selection = section('Selected agent');
+    selection.append(Object.assign(element('div'), { id: 'selection' }));
+}
+
+window.addEventListener('keydown', (event) => {
+    if (event.target instanceof HTMLInputElement || event.target instanceof HTMLSelectElement) return;
+    const mode = MODES.find(([, , shortcut]) => shortcut === event.key);
+    if (mode) setMode(mode[0]);
+    else if (event.key === 'r' || event.key === 'R') {
+        settings.cube.rot = (settings.cube.rot + 15) % 360;
+        for (const refresh of controlsByKey) refresh();
+        onCubeSizeChanged();
+    } else if (event.key === 'g' || event.key === 'G') {
+        requestRebuild();
+    } else if ((event.key === 'Delete' || event.key === 'Backspace') && settings.mode === 'edit' && cubes[editIndex]) {
+        const index = editIndex;
+        editIndex = -1;
+        editCubes(() => cubes.splice(index, 1));
+        setMode('edit');
+    } else if (event.key === ' ') {
+        settings.sim.paused = !settings.sim.paused;
+        event.preventDefault();
+    } else if (event.key === 'z' && (event.ctrlKey || event.metaKey)) {
+        undo();
+        event.preventDefault();
+    } else if (event.key === 'Escape') {
+        selectedId = -1;
+        if (settings.mode === 'edit') setMode('edit');
+    }
+});
+
+window.addEventListener('resize', () => {
+    camera.aspect = viewport.clientWidth / viewport.clientHeight;
+    camera.updateProjectionMatrix();
+    renderer.setSize(viewport.clientWidth, viewport.clientHeight);
+});
+
+/* ------------------------------------------------------------- loop */
+
+const stats = document.getElementById('stats');
+let stepRequested = false;
+let frameCount = 0;
+let lastTime = performance.now();
+let statsTime = lastTime;
+let statsFrames = 0;
+let updateMsTotal = 0;
+let updateCalls = 0;
+const MAX_STEP = 1 / 30;
+
+const frame = (now) => {
+    const dt = Math.min((now - lastTime) / 1000, 0.1);
+    lastTime = now;
+
+    let simulated = 0;
+    if (crowd && (!settings.sim.paused || stepRequested)) {
+        const simDt = stepRequested && settings.sim.paused ? 1 / 60 : dt * settings.sim.speed;
+        const steps = Math.max(1, Math.ceil(simDt / MAX_STEP));
+        const start = performance.now();
+        for (let i = 0; i < steps; i++) crowd.update(navMesh, simDt / steps);
+        updateMsTotal += performance.now() - start;
+        updateCalls++;
+        simulated = simDt;
+        stepRequested = false;
+    }
+
+    updateAgentVisuals(simulated);
+    if (frameCount % 10 === 0 && crowd) refreshAgentStates();
+    updatePaths();
+    controls.update();
+    renderer.render(scene, camera);
+
+    frameCount++;
+    statsFrames++;
+    if (now - statsTime > 500) {
+        const fps = (statsFrames * 1000) / (now - statsTime);
+        stats.textContent = [
+            `FPS            ${fps.toFixed(0)}`,
+            `crowd.update   ${(updateCalls ? updateMsTotal / updateCalls : 0).toFixed(2)} ms${settings.sim.paused ? '  (paused)' : ''}`,
+            `agents         ${agentCount}  walking ${stateCounts.walking}  arrived ${stateCounts.arrived}  waiting ${stateCounts.waiting}  idle ${stateCounts.idle}  invalid ${stateCounts.invalid}`,
+            `nav mesh       ${lastPolyCount} polys  ${navMesh?.tileCount ?? 0} tiles  built in ${lastBuildMs.toFixed(1)} ms${navMeshDirty ? '  (stale, press G to generate)' : ''}`,
+            `cubes          ${cubeGroup.children.length}${cubes.length > cubeGroup.children.length ? ` (${cubes.length - cubeGroup.children.length} more outside the map)` : ''}  map ${settings.world.size} m`,
+        ].join('\n');
+        statsTime = now;
+        statsFrames = 0;
+        updateMsTotal = 0;
+        updateCalls = 0;
+    }
+    requestAnimationFrame(frame);
+};
+
+/* ------------------------------------------------------------ start */
+
+const hadSave = loadSaved();
+for (const refresh of controlsByKey) refresh();
+if (!hadSave) cubes = PRESETS.Sample();
+onWorldSizeChanged(false);
+rebuildNavMesh();
+if (agents.length === 0) {
+    for (let i = 0; i < 24; i++) addAgentAt([-half() * 0.75 + (i % 6) * 1.1, 0, -1.5 + Math.floor(i / 6) * 1.1]);
+}
+setMode('target');
+requestAnimationFrame(frame);
+
+// for poking at the scene from the devtools console
+window.demo = {
+    nc,
+    settings,
+    camera,
+    get selectedId() {
+        return selectedId;
+    },
+    get navMesh() {
+        return navMesh;
+    },
+    get crowd() {
+        return crowd;
+    },
+    get agents() {
+        return agents;
+    },
+    setTarget: (x, y, z) => setTarget([x, y, z]),
+    addAgentAt: (x, y, z) => addAgentAt([x, y, z]),
+    addRandomAgents,
+    clearAgents,
+    rebuildNavMesh,
+    get navMeshDirty() {
+        return navMeshDirty;
+    },
+    get cubes() {
+        return cubes;
+    },
+    loadPreset: (name) => editCubes(() => (cubes = PRESETS[name]())),
+    setWorldSize: (size) => {
+        settings.world.size = size;
+        for (const refresh of controlsByKey) refresh();
+        onWorldSizeChanged();
+    },
+    get stats() {
+        return { agents: agentCount, ...stateCounts, polys: lastPolyCount, buildMs: lastBuildMs, cubes: cubes.length };
+    },
+};
+</script>
+</body>
+</html>

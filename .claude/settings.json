@@ -1,0 +1,54 @@
+{
+    "$schema": "https://json.schemastore.org/claude-code-settings.json",
+    "permissions": {
+        "allow": [
+            "Bash(pnpm check)",
+            "Bash(pnpm check *)",
+            "Bash(pnpm check:env)",
+            "Bash(pnpm test)",
+            "Bash(pnpm test *)",
+            "Bash(pnpm typecheck)",
+            "Bash(pnpm format)",
+            "Bash(pnpm format:check)",
+            "Bash(pnpm build:wasm)",
+            "Bash(pnpm build:wasm *)",
+            "Bash(pnpm build:native)",
+            "Bash(pnpm build:native *)",
+            "Bash(pnpm test:native)",
+            "Bash(pnpm demo:check)",
+            "Bash(npx vitest run *)",
+            "Bash(clang++ -std=c++17 * -fsyntax-only *)",
+            "Bash(node scripts/*)",
+            "Bash(git status)",
+            "Bash(git status *)",
+            "Bash(git diff)",
+            "Bash(git diff *)",
+            "Bash(git log)",
+            "Bash(git log *)"
+        ]
+    },
+    "hooks": {
+        "PreToolUse": [
+            {
+                "matcher": "Edit|Write|MultiEdit|NotebookEdit",
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": "node \"$CLAUDE_PROJECT_DIR/.claude/hooks/guard-generated.mjs\""
+                    }
+                ]
+            }
+        ],
+        "PostToolUse": [
+            {
+                "matcher": "Edit|Write|MultiEdit",
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": "node \"$CLAUDE_PROJECT_DIR/.claude/hooks/format-cpp.mjs\""
+                    }
+                ]
+            }
+        ]
+    }
+}

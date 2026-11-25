@@ -1,0 +1,310 @@
+#include "navcat/crowd.h"
+
+namespace navcat::path_corridor {
+
+namespace {
+
+constexpr double MIN_TARGET_DIST = 0.01;
+
+bool pathsEqual(const std::vector<NodeRef>& first, const std::vector<NodeRef>& second) {
+    if (first.size() != second.size()) return false;
+    for (size_t index = 0; index < first.size(); index++) {
+        if (first[index] != second[index]) return false;
+    }
+    return true;
+}
+
+/** furthest common polygon: the last currentPath index (and its last visited index) present in both */
+void findFurthestCommon(const std::vector<NodeRef>& currentPath, const std::vector<NodeRef>& visited, int64_t& furthestPath,
+                        int64_t& furthestVisited) {
+    furthestPath = -1;
+    furthestVisited = -1;
+
+    for (int64_t i = int64_t(currentPath.size()) - 1; i >= 0; i--) {
+        for (int64_t j = int64_t(visited.size()) - 1; j >= 0; j--) {
+            if (currentPath[size_t(i)] == visited[size_t(j)]) {
+                furthestPath = i;
+                furthestVisited = j;
+                break;
+            }
+        }
+        if (furthestPath != -1) break;
+    }
+}
+
+} // namespace
+
+PathCorridor create() { return PathCorridor{}; }
+
+void reset(PathCorridor& corridor, NodeRef ref, const Vec3& position) {
+    const Vec3 p = position; // `position` may alias corridor.position
+    vec3::copy(corridor.position, p);
+    vec3::copy(corridor.target, p);
+    corridor.path.assign(1, ref);
+    corridor.revision++;
+}
+
+void setPath(PathCorridor& corridor, const Vec3& target, const NodeRef* path, int pathCount) {
+    vec3::copy(corridor.target, target);
+    corridor.path.assign(path, path + (pathCount > 0 ? pathCount : 0));
+    corridor.revision++;
+}
+
+void setPath(PathCorridor& corridor, const Vec3& target, const std::vector<NodeRef>& path) {
+    setPath(corridor, target, path.data(), int(path.size()));
+}
+
+bool mergeStartMoved(std::vector<NodeRef>& out, const std::vector<NodeRef>& currentPath, const std::vector<NodeRef>& visited) {
+    if (visited.empty()) return false;
+    if (visited.size() == 1 && !currentPath.empty() && visited[0] == currentPath[0]) return false;
+
+    int64_t furthestPath = -1;
+    int64_t furthestVisited = -1;
+
+    // find furthest common polygon
+    findFurthestCommon(currentPath, visited, furthestPath, furthestVisited);
+
+    // if no intersection found, just return current path
+    if (furthestPath == -1 || furthestVisited == -1) {
+        return false;
+    }
+
+    // concatenate paths
+    const int64_t currentLength = int64_t(currentPath.size());
+    const int64_t visitedLength = int64_t(visited.size());
+    const int64_t req = visitedLength - furthestVisited;
+    const int64_t orig = furthestPath + 1 < currentLength ? furthestPath + 1 : currentLength;
+    const int64_t size = currentLength - orig > 0 ? currentLength - orig : 0;
+
+    out.clear();
+
+    // store visited polygons (in reverse order)
+    for (int64_t i = 0; i < req; i++) {
+        out.push_back(visited[size_t(visitedLength - 1 - i)]);
+    }
+
+    // add remaining current path
+    for (int64_t i = 0; i < size; i++) {
+        out.push_back(currentPath[size_t(orig + i)]);
+    }
+
+    return true;
+}
+
+bool mergeStartShortcut(std::vector<NodeRef>& out, const std::vector<NodeRef>& currentPath, const std::vector<NodeRef>& visited) {
+    if (visited.empty()) return false;
+
+    int64_t furthestPath = -1;
+    int64_t furthestVisited = -1;
+
+    // find furthest common polygon
+    findFurthestCommon(currentPath, visited, furthestPath, furthestVisited);
+
+    // if no intersection found, just return current path
+    if (furthestPath == -1 || furthestVisited == -1) {
+        return false;
+    }
+
+    // concatenate paths
+    const int64_t req = furthestVisited;
+    if (req <= 0) {
+        return false;
+    }
+
+    const int64_t currentLength = int64_t(currentPath.size());
+    const int64_t orig = furthestPath;
+    const int64_t size = currentLength - orig > 0 ? currentLength - orig : 0;
+
+    out.clear();
+
+    // store visited polygons (not reversed like mergeStartMoved)
+    for (int64_t i = 0; i < req; i++) {
+        out.push_back(visited[size_t(i)]);
+    }
+
+    // add remaining current path
+    for (int64_t i = 0; i < size; i++) {
+        out.push_back(currentPath[size_t(orig + i)]);
+    }
+
+    return true;
+}
+
+bool movePosition(PathCorridor& corridor, const Vec3& newPos, const NavMesh& navMesh, const QueryFilter& filter,
+                  Scratch& scratch) {
+    if (corridor.path.empty()) return false;
+
+    MoveAlongSurfaceResult& result =
+        moveAlongSurface(navMesh, corridor.path[0], corridor.position, newPos, filter, scratch.moveAlongSurface);
+
+    if (result.success) {
+        if (mergeStartMoved(scratch.mergedPath, corridor.path, result.visited) &&
+            !pathsEqual(corridor.path, scratch.mergedPath)) {
+            corridor.path.swap(scratch.mergedPath);
+            corridor.revision++;
+        }
+
+        vec3::copy(corridor.position, result.position);
+
+        return true;
+    }
+
+    return false;
+}
+
+bool findCorners(const PathCorridor& corridor, const NavMesh& navMesh, int maxCorners, std::vector<StraightPathPoint>& outCorners,
+                 Scratch& scratch) {
+    if (corridor.path.empty()) return false;
+
+    const FindStraightPathResult& straightPathResult =
+        findStraightPath(navMesh, corridor.position, corridor.target, corridor.path.data(), int(corridor.path.size()), maxCorners,
+                         0, scratch.straightPath);
+
+    if (!straightPathResult.success || straightPathResult.path.empty()) {
+        outCorners.clear();
+        return false;
+    }
+
+    const std::vector<StraightPathPoint>& corners = straightPathResult.path;
+    size_t firstCornerIndex = 0;
+    size_t cornerEnd = corners.size();
+
+    // prune points in the beginning of the path which are too close
+    while (firstCornerIndex < cornerEnd) {
+        const StraightPathPoint& firstCorner = corners[firstCornerIndex];
+        const double distance = vec3::distance(corridor.position, firstCorner.position);
+
+        // if the first corner is far enough, we're done pruning
+        if (firstCorner.type == NodeType::OFFMESH || distance > MIN_TARGET_DIST) {
+            break;
+        }
+
+        // remove the first corner as it's too close
+        firstCornerIndex++;
+    }
+
+    // prune points after an offmesh connection
+    int64_t firstOffMeshConnectionIndex = -1;
+
+    for (size_t i = firstCornerIndex; i < cornerEnd; i++) {
+        if (corners[i].type == NodeType::OFFMESH) {
+            firstOffMeshConnectionIndex = int64_t(i);
+            break;
+        }
+    }
+
+    if (firstOffMeshConnectionIndex != -1) {
+        cornerEnd = size_t(firstOffMeshConnectionIndex) + 1;
+    }
+
+    outCorners.assign(corners.begin() + std::ptrdiff_t(firstCornerIndex), corners.begin() + std::ptrdiff_t(cornerEnd));
+    return true;
+}
+
+bool corridorIsValid(const PathCorridor& corridor, int maxLookAhead, const NavMesh& navMesh, const QueryFilter& filter) {
+    const int64_t pathLength = int64_t(corridor.path.size());
+    const int64_t n = pathLength < maxLookAhead ? pathLength : maxLookAhead;
+
+    // check nodes are still valid and pass query filter
+    for (int64_t i = 0; i < n; i++) {
+        const NodeRef nodeRef = corridor.path[size_t(i)];
+        if (!isValidNodeRef(navMesh, nodeRef) || !filter.passFilter(nodeRef, navMesh)) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+bool fixPathStart(PathCorridor& corridor, NodeRef safeRef, const Vec3& safePos) {
+    vec3::copy(corridor.position, safePos);
+
+    std::vector<NodeRef>& path = corridor.path;
+    if (path.size() < 3 && !path.empty()) {
+        const NodeRef lastPoly = path.back();
+        path.resize(3);
+        path[2] = lastPoly;
+        path[0] = safeRef;
+        path[1] = INVALID_NODE_REF;
+    } else {
+        // (an empty path grows to [safeRef, INVALID_NODE_REF])
+        if (path.size() < 2) path.resize(2);
+        path[0] = safeRef;
+        path[1] = INVALID_NODE_REF;
+    }
+
+    corridor.revision++;
+
+    return true;
+}
+
+bool optimizePathTopology(PathCorridor& corridor, const NavMesh& navMesh, const QueryFilter& filter, Scratch& scratch) {
+    if (corridor.path.size() < 3) {
+        return false;
+    }
+
+    constexpr int MAX_ITER = 32;
+
+    SlicedNodePathQuery& query = scratch.query;
+
+    // do a local area search from start to end
+    initSlicedFindNodePath(navMesh, query, corridor.path[0], corridor.path.back(), corridor.position, corridor.target, filter);
+
+    updateSlicedFindNodePath(navMesh, query, MAX_ITER);
+
+    SlicedFindNodePathResult& result = scratch.pathResult;
+    finalizeSlicedFindNodePathPartial(navMesh, query, corridor.path.data(), int(corridor.path.size()), result);
+
+    if ((result.status & SlicedFindNodePathStatusFlags::SUCCESS) != 0 && !result.path.empty()) {
+        // merge the optimized path with the corridor using shortcut merge
+        if (mergeStartShortcut(scratch.mergedPath, corridor.path, result.path) &&
+            !pathsEqual(corridor.path, scratch.mergedPath)) {
+            corridor.path.swap(scratch.mergedPath);
+            corridor.revision++;
+        }
+        return true;
+    }
+
+    return false;
+}
+
+bool optimizePathVisibility(PathCorridor& corridor, const Vec3& next, double pathOptimizationRange, const NavMesh& navMesh,
+                            const QueryFilter& filter, Scratch& scratch) {
+    if (corridor.path.empty()) {
+        return false;
+    }
+
+    // Clamp the ray to max distance.
+    Vec3 goal = next;
+    const double dx = goal[0] - corridor.position[0];
+    const double dz = goal[2] - corridor.position[2];
+    double dist = std::sqrt(dx * dx + dz * dz);
+
+    // If too close to the goal, do not try to optimize.
+    if (dist < 0.01) {
+        return false;
+    }
+
+    // Overshoot a little. This helps to optimize open fields in tiled meshes.
+    dist = js::min(dist + 0.01, pathOptimizationRange);
+
+    // Adjust ray length.
+    Vec3 delta;
+    vec3::subtract(delta, goal, corridor.position);
+    vec3::scaleAndAdd(goal, corridor.position, delta, pathOptimizationRange / dist);
+
+    const RaycastResult& result = raycast(navMesh, corridor.path[0], corridor.position, goal, filter, scratch.raycast);
+
+    if (result.path.size() > 1 && result.t > 0.99) {
+        if (mergeStartShortcut(scratch.mergedPath, corridor.path, result.path) &&
+            !pathsEqual(corridor.path, scratch.mergedPath)) {
+            corridor.path.swap(scratch.mergedPath);
+            corridor.revision++;
+            return true;
+        }
+    }
+
+    return false;
+}
+
+} // namespace navcat::path_corridor

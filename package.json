@@ -1,0 +1,27 @@
+{
+    "name": "navcat-cpp",
+    "version": "0.1.0",
+    "private": true,
+    "license": "MIT",
+    "type": "module",
+    "scripts": {
+        "build:wasm": "node scripts/build.mjs wasm",
+        "build:native": "node scripts/build.mjs native",
+        "test:native": "node scripts/build.mjs test",
+        "test": "vitest run",
+        "typecheck": "tsc -p tsconfig.json",
+        "format": "node scripts/format.mjs",
+        "format:check": "node scripts/format.mjs --check",
+        "check": "node scripts/check.mjs",
+        "check:env": "node scripts/check-env.mjs",
+        "demo": "node demo/serve.mjs",
+        "demo:check": "node scripts/demo-check.mjs"
+    },
+    "packageManager": "pnpm@8.15.2",
+    "devDependencies": {
+        "@types/node": "24",
+        "three": "0.183.0",
+        "typescript": "5.9.2",
+        "vitest": "^3.2.4"
+    }
+}

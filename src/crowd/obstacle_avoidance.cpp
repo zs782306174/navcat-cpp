@@ -1,0 +1,496 @@
+#include "navcat/crowd.h"
+
+namespace navcat::obstacle_avoidance {
+
+namespace {
+
+constexpr double DT_PI = PI;
+
+/** grows `source` to `capacity`, zero filling the new entries */
+void growFloat64(std::vector<double>& source, int capacity) { source.resize(size_t(capacity), 0.0); }
+
+/** Helper function to calculate 2D distance. */
+double vdist2D(double ax, double az, double bx, double bz) {
+    const double dx = bx - ax;
+    const double dz = bz - az;
+    return std::sqrt(dx * dx + dz * dz);
+}
+
+/** Prepares obstacles for sampling by calculating side information. */
+void prepareObstacles(ObstacleAvoidanceQuery& query, const Vec3& pos, const Vec3& dvel) {
+    // prepare circular obstacles
+    for (int i = 0; i < query.circleCount; i++) {
+        const size_t index = size_t(i);
+        const double positionX = query.circlePositionX[index];
+        const double positionZ = query.circlePositionZ[index];
+        const double desiredVelocityX = query.circleDesiredVelocityX[index];
+        const double desiredVelocityZ = query.circleDesiredVelocityZ[index];
+        double directionX = positionX - pos[0];
+        const double directionY = query.circlePositionY[index] - pos[1];
+        double directionZ = positionZ - pos[2];
+        const double directionLength = std::sqrt(directionX * directionX + directionY * directionY + directionZ * directionZ);
+        if (directionLength > 0) {
+            const double inverseLength = 1 / directionLength;
+            directionX *= inverseLength;
+            directionZ *= inverseLength;
+        }
+
+        query.circleDirectionX[index] = directionX;
+        query.circleDirectionZ[index] = directionZ;
+
+        const double relativeDesiredX = desiredVelocityX - dvel[0];
+        const double relativeDesiredZ = desiredVelocityZ - dvel[2];
+        // triArea2D(origin, direction, relativeDesired), matching dtTriArea2D
+        const double a = relativeDesiredX * directionZ - directionX * relativeDesiredZ;
+        if (a < 0.01) {
+            query.circleNormalX[index] = -directionZ;
+            query.circleNormalZ[index] = directionX;
+        } else {
+            query.circleNormalX[index] = directionZ;
+            query.circleNormalZ[index] = -directionX;
+        }
+    }
+
+    // prepare segment obstacles
+    for (int i = 0; i < query.segmentCount; i++) {
+        const size_t index = size_t(i);
+        const double startX = query.segmentStartX[index];
+        const double startZ = query.segmentStartZ[index];
+        const double endX = query.segmentEndX[index];
+        const double endZ = query.segmentEndZ[index];
+        const double deltaX = endX - startX;
+        const double deltaZ = endZ - startZ;
+        const double offsetX = pos[0] - startX;
+        const double offsetZ = pos[2] - startZ;
+        const double lengthSqr = deltaX * deltaX + deltaZ * deltaZ;
+        double t = deltaX * offsetX + deltaZ * offsetZ;
+        if (lengthSqr > 0) t /= lengthSqr;
+        t = js::max(0, js::min(1, t));
+        const double distanceX = offsetX - t * deltaX;
+        const double distanceZ = offsetZ - t * deltaZ;
+        const bool touch = distanceX * distanceX + distanceZ * distanceZ < 0.0001;
+
+        query.segmentTouch[index] = touch ? 1 : 0;
+    }
+}
+
+/** Process a velocity sample and calculate its penalty. */
+double processSample(const ObstacleAvoidanceQuery& query, double vcandX, double vcandZ, double posX, double posZ, double rad,
+                     double velX, double velZ, double dvelX, double dvelZ, double minPenalty) {
+    const ObstacleAvoidanceParams& params = query.params;
+
+    // penalty for straying away from desired and current velocities
+    const double vpen = params.weightDesVel * (vdist2D(vcandX, vcandZ, dvelX, dvelZ) * query.invVmax);
+    const double vcpen = params.weightCurVel * (vdist2D(vcandX, vcandZ, velX, velZ) * query.invVmax);
+
+    // find threshold hit time to bail out based on early out penalty
+    const double minPen = minPenalty - vpen - vcpen;
+    const double tThreshold = (params.weightToi / minPen - 0.1) * params.horizTime;
+    if (tThreshold - params.horizTime > -std::numeric_limits<double>::epsilon()) {
+        return minPenalty; // already too much
+    }
+
+    // find min time of impact and exit amongst all obstacles
+    double tmin = params.horizTime;
+    double side = 0;
+    int nside = 0;
+
+    // check circular obstacles
+    for (int i = 0; i < query.circleCount; i++) {
+        const size_t index = size_t(i);
+        // RVO (Reciprocal Velocity Obstacles)
+        const double relativeVelocityX = vcandX * 2 - velX - query.circleVelocityX[index];
+        const double relativeVelocityZ = vcandZ * 2 - velZ - query.circleVelocityZ[index];
+
+        // side bias
+        const double directionDot =
+            query.circleDirectionX[index] * relativeVelocityX + query.circleDirectionZ[index] * relativeVelocityZ;
+        const double normalDot = query.circleNormalX[index] * relativeVelocityX + query.circleNormalZ[index] * relativeVelocityZ;
+        side += js::max(0, js::min(1, js::min(directionDot * 0.5 + 0.5, normalDot * 2)));
+        nside++;
+
+        const double offsetX = query.circlePositionX[index] - posX;
+        const double offsetZ = query.circlePositionZ[index] - posZ;
+        const double combinedRadius = rad + query.circleRadius[index];
+        const double a = relativeVelocityX * relativeVelocityX + relativeVelocityZ * relativeVelocityZ;
+        if (a < 0.0001) continue;
+        const double b = relativeVelocityX * offsetX + relativeVelocityZ * offsetZ;
+        const double c = offsetX * offsetX + offsetZ * offsetZ - combinedRadius * combinedRadius;
+        const double discriminant = b * b - a * c;
+        if (discriminant < 0) continue;
+
+        const double inverseA = 1 / a;
+        const double root = std::sqrt(discriminant);
+        double htmin = (b - root) * inverseA;
+        const double htmax = (b + root) * inverseA;
+
+        // handle overlapping obstacles
+        if (htmin < 0.0 && htmax > 0.0) {
+            // avoid more when overlapped
+            htmin = -htmin * 0.5;
+        }
+
+        if (htmin >= 0.0) {
+            // the closest obstacle is somewhere ahead of us
+            if (htmin < tmin) {
+                tmin = htmin;
+                if (tmin < tThreshold) {
+                    return minPenalty;
+                }
+            }
+        }
+    }
+
+    // check segment obstacles
+    for (int i = 0; i < query.segmentCount; i++) {
+        const size_t index = size_t(i);
+        double htmin = 0;
+
+        if (query.segmentTouch[index] != 0) {
+            // special case when agent is very close to segment
+            const double segmentDirectionX = query.segmentEndX[index] - query.segmentStartX[index];
+            const double segmentDirectionZ = query.segmentEndZ[index] - query.segmentStartZ[index];
+
+            // if the velocity is pointing towards the segment, no collision.
+            if (-segmentDirectionZ * vcandX + segmentDirectionX * vcandZ < 0.0) continue;
+
+            // else immediate collision.
+            htmin = 0.0;
+        } else {
+            const double segmentDirectionX = query.segmentEndX[index] - query.segmentStartX[index];
+            const double segmentDirectionZ = query.segmentEndZ[index] - query.segmentStartZ[index];
+            const double offsetX = posX - query.segmentStartX[index];
+            const double offsetZ = posZ - query.segmentStartZ[index];
+            const double determinant = vcandX * segmentDirectionZ - vcandZ * segmentDirectionX;
+            if (std::fabs(determinant) < 1e-6) continue;
+            const double inverseDeterminant = 1 / determinant;
+            const double rayTime = (segmentDirectionX * offsetZ - segmentDirectionZ * offsetX) * inverseDeterminant;
+            if (rayTime < 0 || rayTime > 1) continue;
+            const double segmentTime = (vcandX * offsetZ - vcandZ * offsetX) * inverseDeterminant;
+            if (segmentTime < 0 || segmentTime > 1) continue;
+            htmin = rayTime;
+        }
+
+        // avoid less when facing walls
+        htmin *= 2.0;
+
+        // track nearest obstacle
+        if (htmin < tmin) {
+            tmin = htmin;
+            if (tmin < tThreshold) {
+                return minPenalty;
+            }
+        }
+    }
+
+    // normalize side bias
+    if (nside > 0) {
+        side /= nside;
+    }
+
+    const double spen = params.weightSide * side;
+    const double tpen = params.weightToi * (1.0 / (0.1 + tmin * query.invHorizTime));
+
+    const double penalty = vpen + vcpen + spen + tpen;
+
+    return penalty;
+}
+
+/** Normalize a 2D vector (ignoring Y component). */
+void normalize2D(Vec3& v) {
+    const double d = std::sqrt(v[0] * v[0] + v[2] * v[2]);
+    if (d == 0) return;
+    const double invD = 1.0 / d;
+    v[0] *= invD;
+    v[2] *= invD;
+}
+
+/** Rotate a 2D vector (ignoring Y component). */
+void rotate2D(Vec3& dest, const Vec3& v, double ang) {
+    const double c = js::cos(ang);
+    const double s = js::sin(ang);
+    dest[0] = v[0] * c - v[2] * s;
+    dest[2] = v[0] * s + v[2] * c;
+    dest[1] = v[1];
+}
+
+} // namespace
+
+ObstacleAvoidanceQuery createObstacleAvoidanceQuery(int maxCircles, int maxSegments) {
+    ObstacleAvoidanceQuery query;
+    const size_t circles = size_t(maxCircles > 0 ? maxCircles : 0);
+    const size_t segments = size_t(maxSegments > 0 ? maxSegments : 0);
+    query.maxCircles = maxCircles;
+    query.maxSegments = maxSegments;
+    query.circleCount = 0;
+    query.segmentCount = 0;
+    query.circlePositionX.assign(circles, 0.0);
+    query.circlePositionY.assign(circles, 0.0);
+    query.circlePositionZ.assign(circles, 0.0);
+    query.circleVelocityX.assign(circles, 0.0);
+    query.circleVelocityZ.assign(circles, 0.0);
+    query.circleDesiredVelocityX.assign(circles, 0.0);
+    query.circleDesiredVelocityZ.assign(circles, 0.0);
+    query.circleRadius.assign(circles, 0.0);
+    query.circleDirectionX.assign(circles, 0.0);
+    query.circleDirectionZ.assign(circles, 0.0);
+    query.circleNormalX.assign(circles, 0.0);
+    query.circleNormalZ.assign(circles, 0.0);
+    query.segmentStartX.assign(segments, 0.0);
+    query.segmentStartZ.assign(segments, 0.0);
+    query.segmentEndX.assign(segments, 0.0);
+    query.segmentEndZ.assign(segments, 0.0);
+    query.segmentTouch.assign(segments, 0);
+    return query;
+}
+
+void setObstacleAvoidanceCircleCapacity(ObstacleAvoidanceQuery& query, double maxCircles) {
+    const double normalized = js::isFinite(maxCircles) ? js::max(0, std::floor(maxCircles)) : 0;
+    // anything near this size cannot be allocated anyway
+    const int capacity = normalized > double(1 << 30) ? (1 << 30) : int(normalized);
+    if (size_t(capacity) > query.circlePositionX.size()) {
+        growFloat64(query.circlePositionX, capacity);
+        growFloat64(query.circlePositionY, capacity);
+        growFloat64(query.circlePositionZ, capacity);
+        growFloat64(query.circleVelocityX, capacity);
+        growFloat64(query.circleVelocityZ, capacity);
+        growFloat64(query.circleDesiredVelocityX, capacity);
+        growFloat64(query.circleDesiredVelocityZ, capacity);
+        growFloat64(query.circleRadius, capacity);
+        growFloat64(query.circleDirectionX, capacity);
+        growFloat64(query.circleDirectionZ, capacity);
+        growFloat64(query.circleNormalX, capacity);
+        growFloat64(query.circleNormalZ, capacity);
+    }
+
+    query.maxCircles = capacity;
+    if (query.circleCount > capacity) query.circleCount = capacity;
+}
+
+void resetObstacleAvoidanceQuery(ObstacleAvoidanceQuery& query) {
+    query.circleCount = 0;
+    query.segmentCount = 0;
+}
+
+void addCircleObstacleValues(ObstacleAvoidanceQuery& query, double positionX, double positionY, double positionZ, double radius,
+                             double velocityX, double velocityZ, double desiredVelocityX, double desiredVelocityZ) {
+    if (query.circleCount >= query.maxCircles) return;
+
+    const size_t index = size_t(query.circleCount);
+    query.circlePositionX[index] = positionX;
+    query.circlePositionY[index] = positionY;
+    query.circlePositionZ[index] = positionZ;
+    query.circleVelocityX[index] = velocityX;
+    query.circleVelocityZ[index] = velocityZ;
+    query.circleDesiredVelocityX[index] = desiredVelocityX;
+    query.circleDesiredVelocityZ[index] = desiredVelocityZ;
+    query.circleRadius[index] = radius;
+
+    query.circleCount++;
+}
+
+void addCircleObstacle(ObstacleAvoidanceQuery& query, const Vec3& pos, double rad, const Vec3& vel, const Vec3& dvel) {
+    // the circle arrays are the only storage; prepareObstacles reads the values straight from them
+    addCircleObstacleValues(query, pos[0], pos[1], pos[2], rad, vel[0], vel[2], dvel[0], dvel[2]);
+}
+
+void addSegmentObstacleValues(ObstacleAvoidanceQuery& query, double startX, double startZ, double endX, double endZ) {
+    if (query.segmentCount >= query.maxSegments) return;
+
+    const size_t index = size_t(query.segmentCount);
+    query.segmentStartX[index] = startX;
+    query.segmentStartZ[index] = startZ;
+    query.segmentEndX[index] = endX;
+    query.segmentEndZ[index] = endZ;
+    query.segmentTouch[index] = 0;
+
+    query.segmentCount++;
+}
+
+void addSegmentObstacle(ObstacleAvoidanceQuery& query, const Vec3& p, const Vec3& q) {
+    addSegmentObstacleValues(query, p[0], p[2], q[0], q[2]);
+}
+
+int sampleVelocityGrid(ObstacleAvoidanceQuery& query, const Vec3& pos, double rad, double vmax, const Vec3& vel, const Vec3& dvel,
+                       const ObstacleAvoidanceParams& params, Vec3& outVelocity) {
+    prepareObstacles(query, pos, dvel);
+
+    query.params = params;
+    query.invHorizTime = 1.0 / query.params.horizTime;
+    query.vmax = vmax;
+    query.invVmax = vmax > 0 ? 1.0 / vmax : MAX_VALUE;
+
+    Vec3 nvel{0, 0, 0};
+
+    const double cvx = dvel[0] * params.velBias;
+    const double cvz = dvel[2] * params.velBias;
+    const double cs = (vmax * 2 * (1 - params.velBias)) / (params.gridSize - 1);
+    const double half = (params.gridSize - 1) * cs * 0.5;
+
+    double minPenalty = MAX_VALUE;
+    int ns = 0;
+
+    // pre-compute vmax squared for bounds checking
+    const double vmaxPlusHalfCs = vmax + cs / 2;
+    const double vmaxSqr = vmaxPlusHalfCs * vmaxPlusHalfCs;
+
+    for (int y = 0; y < params.gridSize; ++y) {
+        for (int x = 0; x < params.gridSize; ++x) {
+            const double vcandX = cvx + x * cs - half;
+            const double vcandZ = cvz + y * cs - half;
+
+            if (vcandX * vcandX + vcandZ * vcandZ > vmaxSqr) {
+                continue;
+            }
+
+            const double penalty =
+                processSample(query, vcandX, vcandZ, pos[0], pos[2], rad, vel[0], vel[2], dvel[0], dvel[2], minPenalty);
+            ns++;
+
+            if (penalty < minPenalty) {
+                minPenalty = penalty;
+                nvel[0] = vcandX;
+                nvel[1] = 0;
+                nvel[2] = vcandZ;
+            }
+        }
+    }
+
+    outVelocity = nvel;
+    return ns;
+}
+
+int sampleVelocityAdaptive(ObstacleAvoidanceQuery& query, const Vec3& pos, double rad, double vmax, const Vec3& vel,
+                           const Vec3& dvel, const ObstacleAvoidanceParams& params, Vec3& outVelocity) {
+    prepareObstacles(query, pos, dvel);
+
+    query.params = params;
+    query.invHorizTime = 1.0 / query.params.horizTime;
+    query.vmax = vmax;
+    query.invVmax = vmax > 0 ? 1.0 / vmax : MAX_VALUE;
+
+    // build sampling pattern aligned to desired velocity
+    std::array<float, PATTERN_SIZE>& pat = query.pattern;
+
+    const double ndivs = js::max(1, js::min(query.params.adaptiveDivs, DT_MAX_PATTERN_DIVS));
+    const double nrings = js::max(1, js::min(query.params.adaptiveRings, DT_MAX_PATTERN_RINGS));
+    const double depth = query.params.adaptiveDepth;
+
+    const double da = (1.0 / ndivs) * DT_PI * 2;
+    const double ca = js::cos(da);
+    const double sa = js::sin(da);
+
+    // desired direction
+    Vec3 ddir = dvel;
+    normalize2D(ddir);
+
+    Vec3 ddir2;
+    rotate2D(ddir2, ddir, da * 0.5); // rotated by da/2
+
+    int npat = query.patternCount;
+    const bool patternReusable = query.patternDivs == ndivs && query.patternRings == nrings && query.patternDepth == depth &&
+                                 query.patternDirectionX == ddir[0] && query.patternDirectionZ == ddir[2];
+
+    // float stores round to float precision; reads widen back to double
+    const auto at = [&pat](int index) -> double { return double(pat[size_t(index)]); };
+    const auto store = [&pat](int index, double value) { pat[size_t(index)] = float(value); };
+
+    if (!patternReusable) {
+        npat = 0;
+
+        // always add sample at zero
+        store(npat * 2, 0);
+        store(npat * 2 + 1, 0);
+        npat++;
+
+        for (int j = 0; j < nrings; ++j) {
+            const double r = (nrings - j) / nrings;
+            // use pattern similar to C++: ddir[(j%2)*3] selects between ddir and ddir2
+            const Vec3& baseDir = j % 2 == 0 ? ddir : ddir2;
+
+            store(npat * 2, baseDir[0] * r);
+            store(npat * 2 + 1, baseDir[2] * r);
+            int last1 = npat;  // Point to the current sample index.
+            int last2 = last1; // Both point to the same location initially.
+            npat++;
+
+            for (int i = 1; i < ndivs - 1; i += 2) {
+                // Get next point on the "right" (rotate CW)
+                store(npat * 2, at(last1 * 2) * ca + at(last1 * 2 + 1) * sa);
+                store(npat * 2 + 1, -at(last1 * 2) * sa + at(last1 * 2 + 1) * ca);
+
+                // Get next point on the "left" (rotate CCW)
+                store(npat * 2 + 2, at(last2 * 2) * ca - at(last2 * 2 + 1) * sa);
+                store(npat * 2 + 3, at(last2 * 2) * sa + at(last2 * 2 + 1) * ca);
+
+                last1 = npat;     // Point to current "right" element.
+                last2 = npat + 1; // Point to current "left" element.
+                npat += 2;
+            }
+
+            if ((js::toInt32(ndivs) & 1) == 0) {
+                store(npat * 2, at(last2 * 2) * ca - at(last2 * 2 + 1) * sa);
+                store(npat * 2 + 1, at(last2 * 2) * sa + at(last2 * 2 + 1) * ca);
+                npat++;
+            }
+        }
+
+        query.patternCount = npat;
+        query.patternDirectionX = ddir[0];
+        query.patternDirectionZ = ddir[2];
+        query.patternDivs = ndivs;
+        query.patternRings = nrings;
+        query.patternDepth = depth;
+    }
+
+    // start sampling
+    double cr = vmax * (1.0 - query.params.velBias);
+    Vec3 res;
+    res[0] = dvel[0] * query.params.velBias;
+    res[1] = 0;
+    res[2] = dvel[2] * query.params.velBias;
+
+    int ns = 0;
+
+    // pre-compute vmax squared for bounds checking
+    const double vmaxPlusEpsilon = vmax + 0.001;
+    const double vmaxSqr = vmaxPlusEpsilon * vmaxPlusEpsilon;
+
+    for (int k = 0; k < depth; ++k) {
+        double minPenalty = MAX_VALUE;
+        double bvelX = 0;
+        double bvelZ = 0;
+
+        const double resX = res[0];
+        const double resZ = res[2];
+
+        for (int i = 0; i < npat; ++i) {
+            const double vcandX = resX + at(i * 2) * cr;
+            const double vcandZ = resZ + at(i * 2 + 1) * cr;
+
+            if (vcandX * vcandX + vcandZ * vcandZ > vmaxSqr) {
+                continue;
+            }
+
+            const double penalty =
+                processSample(query, vcandX, vcandZ, pos[0], pos[2], rad, vel[0], vel[2], dvel[0], dvel[2], minPenalty);
+            ns++;
+
+            if (penalty < minPenalty) {
+                minPenalty = penalty;
+                bvelX = vcandX;
+                bvelZ = vcandZ;
+            }
+        }
+
+        res[0] = bvelX;
+        res[1] = 0;
+        res[2] = bvelZ;
+        cr *= 0.5;
+    }
+
+    outVelocity = res;
+    return ns;
+}
+
+} // namespace navcat::obstacle_avoidance
