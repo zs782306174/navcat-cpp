@@ -142,13 +142,22 @@ export interface AgentParams {
     /** @default radius * 30 */
     pathOptimizationRange?: number;
     separationWeight: number;
+    /**
+     * Pushes path corners this far to the outer side of each turn (world units), e.g. half the
+     * width of a group walking together, so the group clears the inner corner. Passages narrower
+     * than 2 * cornerOffset are walked on their centreline. @default 0 (shortest path corners)
+     */
+    cornerOffset?: number;
     /** CrowdUpdateFlags */
     updateFlags: number;
     /** @default the module's defaultQueryFilter */
     queryFilter?: QueryFilter;
     /** @default DEFAULT_OBSTACLE_AVOIDANCE_PARAMS */
     obstacleAvoidance?: ObstacleAvoidanceParams;
-    /** frames between obstacle-avoidance solves @default 1 */
+    /**
+     * frames between obstacle-avoidance solves; agents keep their last avoidance velocity in between,
+     * and are staggered by id so each frame solves about 1/interval of them @default 1
+     */
     obstacleAvoidanceUpdateInterval?: number;
 }
 
@@ -159,10 +168,18 @@ export interface CrowdOptions {
     maxIterationsPerAgent?: number;
     /** @default 20 */
     quickSearchIterations?: number;
-    /** @default 8 */
+    /**
+     * nearest agents (within collisionQueryRange) kept per agent: the obstacle-avoidance circles,
+     * the agents SEPARATION pushes away from, and what getAgentNeighbors returns @default 6
+     */
     maxObstacleAvoidanceNeighbors?: number;
     /** @default Infinity */
     maxAvoidanceSamplesPerUpdate?: number;
+    /**
+     * passes over the overlapping agent pairs per update, stopping early once none overlap; dense
+     * crowds need ~24 to separate within one update, fewer leave the rest to later updates @default 8
+     */
+    maxCollisionIterations?: number;
     /** @default [maxAgentRadius, maxAgentRadius, maxAgentRadius] */
     agentPlacementHalfExtents?: Vec3;
 }
@@ -225,6 +242,7 @@ export interface Crowd {
     quickSearchIterations: number;
     maxObstacleAvoidanceNeighbors: number;
     maxAvoidanceSamplesPerUpdate: number;
+    maxCollisionIterations: number;
 
     addAgent(navMesh: NavMesh, position: Vec3, params: AgentParams): number;
     /** replaces the agent's parameters, like editing Agent fields between updates */
@@ -243,6 +261,7 @@ export interface Crowd {
     getAgentIds(): number[];
     getAgentPath(id: number): NodeRef[];
     getAgentCorners(id: number): StraightPathPoint[];
+    /** the nearest maxObstacleAvoidanceNeighbors agents (dist is squared), as of the agent's last planning update */
     getAgentNeighbors(id: number): { agentId: number; dist: number }[];
     /**
      * Writes xyz per agent into `out` (grown if too small) in dense slot order and

@@ -124,7 +124,9 @@ const settings = {
         separation: true,
         optimizeVis: true,
         optimizeTopo: true,
-        quality: 'default',
+        teamOffset: true,
+        quality: 'low',
+        avoidanceInterval: 6,
         spawnCount: 20,
     },
     sim: { paused: false, speed: 1, showPaths: true, onlySelected: false },
@@ -135,6 +137,9 @@ let cubes = [];
 /** half the map side; the map is the square [-half, half] on x and z */
 const half = () => settings.world.size / 2;
 
+/** saves before version 2 used the slow avoidance quality as the default; theirs is not restored */
+const SETTINGS_VERSION = 2;
+
 const loadSaved = () => {
     try {
         const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? 'null');
@@ -142,7 +147,8 @@ const loadSaved = () => {
         if (Array.isArray(saved.cubes)) cubes = saved.cubes;
         Object.assign(settings.world, saved.world ?? {});
         Object.assign(settings.nav, saved.nav ?? {});
-        Object.assign(settings.agent, saved.agent ?? {});
+        const { quality, ...agent } = saved.agent ?? {};
+        Object.assign(settings.agent, agent, (saved.version ?? 1) >= SETTINGS_VERSION && quality ? { quality } : {});
         Object.assign(settings.cube, saved.cube ?? {});
         return true;
     } catch {
@@ -154,7 +160,7 @@ const save = () => {
     try {
         localStorage.setItem(
             STORAGE_KEY,
-            JSON.stringify({ cubes, world: settings.world, nav: settings.nav, agent: settings.agent, cube: settings.cube }),
+            JSON.stringify({ version: SETTINGS_VERSION, cubes, world: settings.world, nav: settings.nav, agent: settings.agent, cube: settings.cube }),
         );
     } catch {
         // storage unavailable (private mode etc.), the demo works without it
@@ -546,10 +552,15 @@ const rebuildNavMeshVisual = () => {
 
 /* --------------------------------------------------------------- agents */
 
-/** { id, color, target: [x, y, z] | null, prev, heading, state, targetState, reached } */
+/** { id, color, target: [x, y, z] | null, prev, heading, state, targetState, reached, cornerOffset } */
 let agents = [];
 const agentsById = new Map();
 let selectedId = -1;
+
+/** spacing per agent in a team, in agent radii: the team width is about sqrt(count) * TEAM_SPACING * radius */
+const TEAM_SPACING = 2.5;
+
+const targetKey = (target) => target.map((value) => value.toFixed(3)).join(',');
 
 const QUALITY = {
     low: { velBias: 0.5, adaptiveDivs: 5, adaptiveRings: 2, adaptiveDepth: 1 },
@@ -558,7 +569,7 @@ const QUALITY = {
     high: { velBias: 0.5, adaptiveDivs: 7, adaptiveRings: 3, adaptiveDepth: 3 },
 };
 
-const agentParams = () => {
+const agentParams = (cornerOffset = 0) => {
     const a = settings.agent;
     const f = nc.CrowdUpdateFlags;
     let updateFlags = 0;
@@ -574,15 +585,36 @@ const agentParams = () => {
         maxSpeed: a.maxSpeed,
         collisionQueryRange: a.collisionQueryRange,
         separationWeight: a.separationWeight,
+        cornerOffset,
         updateFlags,
         obstacleAvoidance: { ...nc.DEFAULT_OBSTACLE_AVOIDANCE_PARAMS, ...QUALITY[a.quality] },
+        obstacleAvoidanceUpdateInterval: a.avoidanceInterval,
     };
+};
+
+/**
+ * A team is the agents walking to the same target. Each one gets half the team
+ * width as its cornerOffset, so the team turns wide enough to clear the corners.
+ * `force` resends the params of every agent (after an agent setting changed).
+ */
+const updateTeamOffsets = (force = false) => {
+    const teamSizes = new Map();
+    for (const record of agents) {
+        if (record.target) teamSizes.set(targetKey(record.target), (teamSizes.get(targetKey(record.target)) ?? 0) + 1);
+    }
+    for (const record of agents) {
+        const size = record.target && settings.agent.teamOffset ? teamSizes.get(targetKey(record.target)) : 0;
+        const offset = (Math.sqrt(size) * TEAM_SPACING * settings.agent.radius) / 2;
+        if (!force && offset === record.cornerOffset) continue;
+        record.cornerOffset = offset;
+        crowd.setAgentParams(record.id, agentParams(offset));
+    }
 };
 
 const createCrowd = () => nc.createCrowd(settings.agent.radius, { agentPlacementHalfExtents: [2, 4, 2] });
 
 const registerAgent = (id, target = null) => {
-    const record = { id, color: hashColor(agents.length * 3 + 1, 0.7, 0.6), target, prev: null, heading: 0, state: 1, targetState: 0, reached: false };
+    const record = { id, color: hashColor(agents.length * 3 + 1, 0.7, 0.6), target, prev: null, heading: 0, state: 1, targetState: 0, reached: false, cornerOffset: 0 };
     agents.push(record);
     agentsById.set(id, record);
     return record;
@@ -616,8 +648,7 @@ const clearAgents = () => {
 };
 
 const applyAgentParams = () => {
-    const params = agentParams();
-    for (const record of agents) crowd.setAgentParams(record.id, params);
+    updateTeamOffsets(true);
     rebuildCapsules(capsuleCapacity);
     save();
 };
@@ -633,6 +664,7 @@ const setTarget = (point) => {
     for (const record of targets) {
         if (crowd.requestMoveTarget(record.id, nearest.ref, nearest.point)) record.target = nearest.point;
     }
+    updateTeamOffsets();
     rebuildMarkers();
     return true;
 };
@@ -699,6 +731,7 @@ const rebuildNavMesh = () => {
             if (nearest && crowd.requestMoveTarget(id, nearest.ref, nearest.point)) moved.target = nearest.point;
         }
     }
+    updateTeamOffsets();
     rebuildNavMeshVisual();
     rebuildMarkers();
 };
@@ -826,7 +859,7 @@ const rebuildMarkers = () => {
     const seen = new Set();
     for (const record of agents) {
         if (!record.target) continue;
-        const key = record.target.map((value) => value.toFixed(3)).join(',');
+        const key = targetKey(record.target);
         if (seen.has(key)) continue;
         seen.add(key);
         const ring = new THREE.Mesh(
@@ -873,6 +906,7 @@ const refreshAgentStates = () => {
         `targetReached ${selected.targetReached ? 'yes' : 'no'}${selected.targetPathIsPartial ? ' (partial path)' : ''}`,
         `speed         ${speed.toFixed(2)} / ${selected.maxSpeed.toFixed(2)}`,
         `corridor len  ${crowd.getAgentPath(selectedId).length}`,
+        `turn offset   ${(agentsById.get(selectedId)?.cornerOffset ?? 0).toFixed(2)} m`,
         `neighbours    ${crowd.getAgentNeighbors(selectedId).length}`,
         `position      ${selected.position.map((value) => value.toFixed(2)).join(', ')}`,
     ].join('\n');
@@ -1343,18 +1377,30 @@ const buttons = (parent, list) => {
     checkbox(agent, 'Separation SEPARATION', settings.agent, 'separation', applyAgentParams);
     checkbox(agent, 'Visibility optimization OPTIMIZE_VIS', settings.agent, 'optimizeVis', applyAgentParams);
     checkbox(agent, 'Topology optimization OPTIMIZE_TOPO', settings.agent, 'optimizeTopo', applyAgentParams);
+    checkbox(agent, 'Wide turns: offset by half the team width (cornerOffset)', settings.agent, 'teamOffset', applyAgentParams);
+    agent.append(
+        element('div', 'note', `Team = the agents walking to the same target, width ≈ √count × ${TEAM_SPACING} × radius. Passages narrower than the team are walked on their centreline.`),
+    );
     select(
         agent,
         'Avoidance quality',
         settings.agent,
         'quality',
         [
-            ['low', 'Low'],
-            ['medium', 'Medium'],
-            ['default', 'Standard (default)'],
-            ['high', 'High'],
+            ['low', 'Low, 11 samples (default)'],
+            ['medium', 'Medium, 22 samples'],
+            ['default', 'Standard, 75 samples'],
+            ['high', 'High, 66 samples'],
         ],
         applyAgentParams,
+    );
+    slider(agent, 'Avoidance interval', settings.agent, 'avoidanceInterval', 1, 8, 1, applyAgentParams, ' frames');
+    agent.append(
+        element(
+            'div',
+            'note',
+            'Each agent re-plans (corners, steering, neighbours, avoidance) every N updates and keeps its velocity in between; agents take turns, so each update plans 1/N of them.',
+        ),
     );
     agent.append(element('div', 'note', 'Changes apply to all agents immediately.'));
     slider(agent, 'Batch size', settings.agent, 'spawnCount', 1, 500, 1, save);
@@ -1423,7 +1469,11 @@ let lastTime = performance.now();
 let statsTime = lastTime;
 let statsFrames = 0;
 let updateMsTotal = 0;
+/** crowd.update calls and the frames that made them, since the last stats refresh */
 let updateCalls = 0;
+let updateFrames = 0;
+/** mean ms per crowd.update call over the last stats period */
+let updateMs = 0;
 const MAX_STEP = 1 / 30;
 
 const frame = (now) => {
@@ -1437,7 +1487,8 @@ const frame = (now) => {
         const start = performance.now();
         for (let i = 0; i < steps; i++) crowd.update(navMesh, simDt / steps);
         updateMsTotal += performance.now() - start;
-        updateCalls++;
+        updateCalls += steps;
+        updateFrames++;
         simulated = simDt;
         stepRequested = false;
     }
@@ -1452,9 +1503,11 @@ const frame = (now) => {
     statsFrames++;
     if (now - statsTime > 500) {
         const fps = (statsFrames * 1000) / (now - statsTime);
+        updateMs = updateCalls ? updateMsTotal / updateCalls : 0;
+        const callsPerFrame = updateFrames ? updateCalls / updateFrames : 0;
         stats.textContent = [
             `FPS            ${fps.toFixed(0)}`,
-            `crowd.update   ${(updateCalls ? updateMsTotal / updateCalls : 0).toFixed(2)} ms${settings.sim.paused ? '  (paused)' : ''}`,
+            `crowd.update   ${updateMs.toFixed(2)} ms per call, ${callsPerFrame.toFixed(1)} calls per frame${settings.sim.paused ? '  (paused)' : ''}`,
             `agents         ${agentCount}  walking ${stateCounts.walking}  arrived ${stateCounts.arrived}  waiting ${stateCounts.waiting}  idle ${stateCounts.idle}  invalid ${stateCounts.invalid}`,
             `nav mesh       ${lastPolyCount} polys  ${navMesh?.tileCount ?? 0} tiles  built in ${lastBuildMs.toFixed(1)} ms${navMeshDirty ? '  (stale, press G to generate)' : ''}`,
             `cubes          ${cubeGroup.children.length}${cubes.length > cubeGroup.children.length ? ` (${cubes.length - cubeGroup.children.length} more outside the map)` : ''}  map ${settings.world.size} m`,
@@ -1463,6 +1516,7 @@ const frame = (now) => {
         statsFrames = 0;
         updateMsTotal = 0;
         updateCalls = 0;
+        updateFrames = 0;
     }
     requestAnimationFrame(frame);
 };
@@ -1515,7 +1569,7 @@ window.demo = {
         onWorldSizeChanged();
     },
     get stats() {
-        return { agents: agentCount, ...stateCounts, polys: lastPolyCount, buildMs: lastBuildMs, cubes: cubes.length };
+        return { agents: agentCount, ...stateCounts, polys: lastPolyCount, buildMs: lastBuildMs, cubes: cubes.length, updateMs };
     },
 };
 </script>

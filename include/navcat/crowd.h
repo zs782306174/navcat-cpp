@@ -61,6 +61,10 @@ struct ObstacleAvoidanceQuery {
     /** normal pointing away from velocity (used for side selection during sampling) */
     std::vector<double> circleNormalX;
     std::vector<double> circleNormalZ;
+    /** per solve: circle position - agent position, and |offset|^2 - (agent radius + circle radius)^2 */
+    std::vector<double> circleOffsetX;
+    std::vector<double> circleOffsetZ;
+    std::vector<double> circleDistanceTerm;
 
     /* segment obstacles, sized to maxSegments */
     std::vector<double> segmentStartX;
@@ -69,6 +73,12 @@ struct ObstacleAvoidanceQuery {
     std::vector<double> segmentEndZ;
     /** 1 if the agent is very close to the segment */
     std::vector<uint8_t> segmentTouch;
+    /** per solve: end - start, agent position - start, and their cross product */
+    std::vector<double> segmentDirectionX;
+    std::vector<double> segmentDirectionZ;
+    std::vector<double> segmentOffsetX;
+    std::vector<double> segmentOffsetZ;
+    std::vector<double> segmentRayNumerator;
 
     /* internal state for sampling */
     ObstacleAvoidanceParams params{0.4, 2.0, 0.75, 0.75, 2.5, 2.5, 33, 7, 2, 5};
@@ -84,6 +94,12 @@ struct ObstacleAvoidanceQuery {
     double patternDivs = 0;
     double patternRings = 0;
     double patternDepth = 0;
+    /** cos / sin of the pattern's division angle and half of it, for patternTrigDivs divisions */
+    double patternTrigDivs = std::numeric_limits<double>::quiet_NaN();
+    double patternCos = 0;
+    double patternSin = 0;
+    double patternHalfCos = 0;
+    double patternHalfSin = 0;
 };
 
 ObstacleAvoidanceQuery createObstacleAvoidanceQuery(int maxCircles, int maxSegments);
@@ -187,6 +203,11 @@ struct PathCorridor {
     Vec3 position{0, 0, 0};
     Vec3 target{0, 0, 0};
     std::vector<NodeRef> path;
+    /**
+     * path[0], INVALID_NODE_REF for an empty path. Kept by the path_corridor
+     * functions so the per-frame movePosition does not read the path array.
+     */
+    NodeRef firstRef = INVALID_NODE_REF;
     /** bumped whenever `path` (or the corridor as a whole) is replaced */
     int64_t revision = 0;
 };
@@ -203,6 +224,7 @@ struct Scratch {
     SlicedNodePathQuery query;
     SlicedFindNodePathResult pathResult;
     RaycastResult raycast;
+    FindNearestPolyResult nearestPoly;
 };
 
 PathCorridor create();
@@ -229,9 +251,15 @@ bool movePosition(PathCorridor& corridor, const Vec3& newPos, const NavMesh& nav
  * findCorners with `outCorners` (the crowd form). Returns false when no corners
  * are found; `outCorners` is cleared when the straight path fails, and left as is
  * when the corridor path is empty.
+ *
+ * With cornerOffset > 0, every corner between two path points is pushed to the
+ * outer side of its turn so that both legs pass cornerOffset away from the
+ * original corner (turns sharper than 90 degrees count as 90). The push is
+ * limited to half the free space on that side (raycast with `filter`), so a
+ * passage narrower than 2 * cornerOffset puts the corner on its centreline.
  */
 bool findCorners(const PathCorridor& corridor, const NavMesh& navMesh, int maxCorners, std::vector<StraightPathPoint>& outCorners,
-                 Scratch& scratch);
+                 Scratch& scratch, double cornerOffset = 0, const QueryFilter& filter = defaultQueryFilter());
 
 bool corridorIsValid(const PathCorridor& corridor, int maxLookAhead, const NavMesh& navMesh, const QueryFilter& filter);
 
@@ -339,12 +367,26 @@ struct AgentParams {
     double pathOptimizationRange = -1;
     /** Separation weight, only applied with CrowdUpdateFlags::SEPARATION */
     double separationWeight = 0;
+    /**
+     * Pushes path corners this far (in world units) to the outer side of each
+     * turn, e.g. half the width of a group walking together, so the group clears
+     * the inner corner. Passages narrower than 2 * cornerOffset are walked on
+     * their centreline. 0 (the default), negative or non-finite: shortest path
+     * corners. @see path_corridor::findCorners
+     */
+    double cornerOffset = 0;
     /** @see CrowdUpdateFlags */
     uint32_t updateFlags = 0;
     /** copied by value; `queryFilter.id` identifies the filter */
     QueryFilter queryFilter{};
     ObstacleAvoidanceParams obstacleAvoidance = DEFAULT_OBSTACLE_AVOIDANCE_PARAMS;
-    /** Number of frames between obstacle-avoidance solves. Normalized: non-finite → 1, else max(1, floor) */
+    /**
+     * Number of frames between obstacle-avoidance solves. Between solves the agent
+     * keeps its last avoidance velocity, and its corners, steering, nearest
+     * neighbours and local boundary (the inputs of the solve) are not updated.
+     * Agents are staggered by id, so each frame about 1/interval of them solve.
+     * Normalized: non-finite → 1, else max(1, floor)
+     */
     double obstacleAvoidanceUpdateInterval = 1;
 };
 
@@ -366,30 +408,25 @@ struct AgentMotion {
     Vec3 displacement{0, 0, 0};
 };
 
-/** Cold per-agent state (everything that is not in the AgentSoA), slot ordered. */
+/**
+ * Cold per-agent state (everything that is not in the AgentSoA), slot ordered.
+ * Each agent's data is large and scattered over many cache lines, so the
+ * update stages that visit every agent read only the AgentStore; AgentData
+ * is read for agents that plan, move along their corridor or search a path.
+ */
 struct AgentData {
     double height = 0;
     double pathOptimizationRange = 0;
+    /** normalized AgentParams::cornerOffset, >= 0 */
+    double cornerOffset = 0;
     QueryFilter queryFilter{};
     ObstacleAvoidanceParams obstacleAvoidance = DEFAULT_OBSTACLE_AVOIDANCE_PARAMS;
-    /** normalized, >= 1 */
-    double obstacleAvoidanceUpdateInterval = 1;
-    /** internal frame counter for the solve interval */
-    double obstacleAvoidanceUpdateTick = 0;
 
-    path_corridor::PathCorridor corridor;
     local_boundary::LocalBoundary boundary;
     SlicedNodePathQuery slicedQuery;
-    obstacle_avoidance::ObstacleAvoidanceQuery obstacleAvoidanceQuery;
     std::vector<StraightPathPoint> corners;
 
-    /** NULL_NODE_REF when there is no target */
-    NodeRef targetRef = NULL_NODE_REF;
     bool targetReplan = false;
-    double targetPathfindingTime = 0;
-    bool targetPathIsPartial = false;
-    bool targetReached = false;
-    double topologyOptTime = 0;
 
     /**
      * What the public agent shows for an agent that is not WALKING. Only the
@@ -436,6 +473,23 @@ struct AgentStore {
     /** QueryFilter::id the path was last validated with, -1 when never validated */
     std::vector<int64_t> pathValidationFilters;
     std::vector<double> visibilityOptimizationTime;
+    /** NULL_NODE_REF when there is no target */
+    std::vector<NodeRef> targetRef;
+    std::vector<uint8_t> targetReached;
+    std::vector<uint8_t> targetPathIsPartial;
+    std::vector<double> targetPathfindingTime;
+    std::vector<double> topologyOptTime;
+    /** normalized AgentParams::obstacleAvoidanceUpdateInterval, >= 1 */
+    std::vector<double> avoidanceUpdateInterval;
+    /** frame counter for the solve interval, starts at the agent id */
+    std::vector<double> avoidanceUpdateTick;
+    /** steering: the corridor ends at the final target; refreshed when the agent plans */
+    std::vector<uint8_t> finalGoal;
+    /**
+     * 1 when the agent plans this update: corners, steering, nearest neighbours,
+     * local boundary and avoidance. See AgentParams::obstacleAvoidanceUpdateInterval.
+     */
+    std::vector<uint8_t> planning;
 
     /** Dense slot lists used by the hot update stages. Kept in slot order. */
     bool activeSlotsDirty = true;
@@ -446,17 +500,19 @@ struct AgentStore {
     std::vector<int32_t> collisionSlots;
     int32_t collisionCount = 0;
 
+    /** nearest neighbours per slot (at most neighborStride, sorted by distance) at slot * neighborStride */
     std::vector<int32_t> neighborStarts;
     std::vector<int32_t> neighborCounts;
     std::vector<int32_t> neighborSlots;
+    /** squared 3D distances */
     std::vector<double> neighborDistances;
     int32_t neighborCount = 0;
+    int32_t neighborStride = 0;
     uint64_t neighborRevision = 0;
-    std::vector<int32_t> avoidanceNeighborStarts;
-    std::vector<int32_t> avoidanceNeighborCounts;
-    std::vector<int32_t> avoidanceNeighborSlots;
-    std::vector<double> avoidanceNeighborDistances;
-    int32_t avoidanceNeighborCount = 0;
+    /** separation push summed over the neighbours by updateNeighbours, read by steering */
+    std::vector<double> separationX;
+    std::vector<double> separationZ;
+    std::vector<double> separationCount;
     std::vector<int32_t> collisionPairA;
     std::vector<int32_t> collisionPairB;
     int32_t collisionPairCount = 0;
@@ -466,6 +522,11 @@ struct AgentStore {
     std::vector<int32_t> gridOffsets;
     std::vector<int32_t> gridCursors;
     std::vector<int32_t> gridSlots;
+    /** positions and radii of gridSlots, refreshed every update */
+    std::vector<double> gridPositionX;
+    std::vector<double> gridPositionY;
+    std::vector<double> gridPositionZ;
+    std::vector<double> gridRadius;
     std::vector<int32_t> gridCellBySlot;
     bool gridBuilt = false;
     double gridMinX = 0;
@@ -482,7 +543,6 @@ constexpr int32_t INITIAL_NEIGHBOR_CAPACITY = 64;
 void createAgentSoA(AgentStore& store, int32_t capacity = INITIAL_AGENT_CAPACITY);
 void ensureAgentCapacity(AgentStore& store, int32_t required);
 void ensureNeighborCapacity(AgentStore& store, int64_t required);
-void ensureAvoidanceNeighborCapacity(AgentStore& store, int64_t required);
 void ensureCollisionPairCapacity(AgentStore& store, int64_t required);
 void ensureGridCapacity(AgentStore& store, int64_t cellCount);
 void rebuildActiveSlots(AgentStore& store);
@@ -523,7 +583,8 @@ struct SharedPathCache {
 };
 
 constexpr int32_t MAX_SHARED_PATHS = 4096;
-constexpr double DEFAULT_MAX_OBSTACLE_AVOIDANCE_NEIGHBORS = 8;
+constexpr double DEFAULT_MAX_OBSTACLE_AVOIDANCE_NEIGHBORS = 6;
+constexpr double DEFAULT_MAX_COLLISION_ITERATIONS = 8;
 
 } // namespace crowd
 
@@ -535,10 +596,21 @@ public:
     /* public config */
     double maxAgentRadius;
     Vec3 agentPlacementHalfExtents;
-    /** Maximum nearest agents considered by obstacle avoidance. Non-finite → 8, else max(0, floor). */
+    /**
+     * Maximum nearest agents (within collisionQueryRange) kept per agent: they
+     * are the obstacle-avoidance circles, push the agent away with SEPARATION
+     * and are what agentNeighbors returns. Non-finite → 6, else max(0, floor).
+     */
     double maxObstacleAvoidanceNeighbors = crowd::DEFAULT_MAX_OBSTACLE_AVOIDANCE_NEIGHBORS;
     /** Optional per-update sample budget. Non-finite → Infinity (full solve), else max(0, floor). */
     double maxAvoidanceSamplesPerUpdate = INF;
+    /**
+     * Passes over the overlapping agent pairs per update; stops early once no
+     * pair overlaps. Dense crowds can need ~24 passes to separate within one
+     * update, fewer passes leave the rest of the overlap to the next updates.
+     * Non-finite → 8, else max(0, floor).
+     */
+    double maxCollisionIterations = crowd::DEFAULT_MAX_COLLISION_ITERATIONS;
     /** Maximum pathfinding iterations distributed across all agents per update. */
     double maxIterationsPerUpdate = 600;
     /** Maximum pathfinding iterations per agent per update. */
@@ -620,7 +692,6 @@ public:
     const std::vector<NodeRef>* agentCorridorPath(int32_t id) const;
     const std::vector<StraightPathPoint>* agentCorners(int32_t id) const;
     const local_boundary::LocalBoundary* agentBoundary(int32_t id) const;
-    const obstacle_avoidance::ObstacleAvoidanceQuery* agentObstacleAvoidanceQuery(int32_t id) const;
 
     /** Neighbour list (agent ids and squared distances) in CSR order. Returns the count. */
     int agentNeighbors(int32_t id, std::vector<int32_t>& ids, std::vector<double>& distSqr) const;
@@ -642,18 +713,18 @@ private:
 
     /* update stages */
     void syncActiveSlots();
+    void selectPlanningAgents();
     void checkPathValidity(const NavMesh& navMesh, double deltaTime);
     void updateTopologyOptimization(const NavMesh& navMesh, double deltaTime);
     void updateMoveRequests(const NavMesh& navMesh, double deltaTime);
-    void buildSpecializedNeighborBuffers(int32_t maxAvoidanceNeighbors);
-    void updateNeighbours(int32_t maxAvoidanceNeighbors, double deltaTime, CrowdUpdateProfile* profile);
+    void updateNeighbours(int32_t maxNeighbors, double deltaTime, CrowdUpdateProfile* profile);
     void updateLocalBoundaries(const NavMesh& navMesh);
     void updateCorners(const NavMesh& navMesh, double deltaTime);
     void updateOffMeshConnectionTriggers();
     void updateSteering();
     void updateVelocityPlanning(int32_t maxAvoidanceNeighbors, double maxAvoidanceSamples, CrowdUpdateProfile* profile);
     void integrate(double deltaTime);
-    void handleCollisions(double deltaTime);
+    void handleCollisions(double deltaTime, int iterations);
     void updateCorridors(const NavMesh& navMesh);
     void offMeshConnectionUpdate();
 
@@ -672,6 +743,8 @@ private:
     int32_t agentIdCounter_ = 0;
     crowd::AgentStore store_;
     std::vector<crowd::AgentData> agents_;
+    /** slot ordered like agents_; kept apart so the per-frame corridor update reads them in sequence */
+    std::vector<path_corridor::PathCorridor> corridors_;
     crowd::SharedPathCache sharedPathCache_;
     /** set when setAgentParams changed a store updateFlags value since the last frame start */
     bool updateFlagsChanged_ = false;
@@ -682,6 +755,13 @@ private:
     SlicedFindNodePathResult pathResult_;
     std::vector<NodeRef> mergedPath_;
     FindNearestPolyResult nearestPolyResult_;
+    /** updateNeighbours: grid indices of one agent's nearest neighbours */
+    std::vector<int32_t> neighbourScratch_;
+    /** the obstacle-avoidance query of the agent being solved, shared so it stays in cache */
+    obstacle_avoidance::ObstacleAvoidanceQuery avoidanceQuery_;
+    /** navMesh revision at the last update, to check every path after a navmesh change */
+    int64_t checkedNavMeshRevision_ = -1;
+    const NavMesh* checkedNavMesh_ = nullptr;
 };
 
 } // namespace navcat

@@ -5,6 +5,14 @@ namespace navcat::path_corridor {
 namespace {
 
 constexpr double MIN_TARGET_DIST = 0.01;
+/** legs shorter than this give no usable turn direction, the corner is left in place */
+constexpr double CORNER_MIN_LEG = 0.001;
+/** the free-space ray starts this far out from the corner, inside a polygon */
+constexpr double CORNER_PROBE_DIST = 0.01;
+constexpr Vec3 CORNER_PROBE_HALF_EXTENTS{0.1, 1.0, 0.1};
+/** sqrt(x * x + z * z): deterministic, and cheaper than the exact js::hypot this code does not need */
+inline double length2D(double x, double z) { return std::sqrt(x * x + z * z); }
+constexpr double SQRT1_2 = 0.7071067811865476;
 
 bool pathsEqual(const std::vector<NodeRef>& first, const std::vector<NodeRef>& second) {
     if (first.size() != second.size()) return false;
@@ -32,6 +40,112 @@ void findFurthestCommon(const std::vector<NodeRef>& currentPath, const std::vect
     }
 }
 
+/** whether the xz point is inside the (convex) polygon */
+bool polyContains(const NavMesh& navMesh, NodeRef nodeRef, double x, double z) {
+    const TileAndPoly tileAndPoly = getTileAndPolyByRef(nodeRef, navMesh);
+    if (!tileAndPoly.success) return false;
+    const NavMeshTile& tile = *tileAndPoly.tile;
+    const int32_t* polyVertices = tile.polyVertsOf(*tileAndPoly.poly);
+    const int vertexCount = tileAndPoly.poly->vertCount;
+    bool positive = false;
+    bool negative = false;
+    for (int i = 0, j = vertexCount - 1; i < vertexCount; j = i++) {
+        const double* a = tile.vertices.data() + size_t(polyVertices[j]) * 3;
+        const double* b = tile.vertices.data() + size_t(polyVertices[i]) * 3;
+        const double cross = (b[0] - a[0]) * (z - a[2]) - (b[2] - a[2]) * (x - a[0]);
+        if (cross > 0) positive = true;
+        if (cross < 0) negative = true;
+        if (positive && negative) return false;
+    }
+    return vertexCount >= 3;
+}
+
+/**
+ * Pushes every corner between two points to the outer side of its turn (see
+ * findCorners). Legs are measured between the original corners.
+ */
+void offsetCorners(std::vector<StraightPathPoint>& corners, double offset, const std::vector<NodeRef>& path,
+                   const NavMesh& navMesh, const QueryFilter& filter, Scratch& scratch) {
+    if (corners.size() < 3) return;
+
+    // corners come in path order; a corner is a vertex of the portal into its nodeRef
+    size_t pathIndex = 0;
+    Vec3 previous = corners[0].position;
+    for (size_t i = 1; i + 1 < corners.size(); i++) {
+        StraightPathPoint& point = corners[i];
+        const Vec3 from = previous;
+        const Vec3 corner = point.position;
+        previous = corner;
+        if (point.type != NodeType::POLY || (point.flags & StraightPathPointFlags::END) != 0) continue;
+
+        const Vec3& next = corners[i + 1].position;
+        double inX = corner[0] - from[0];
+        double inZ = corner[2] - from[2];
+        double outX = next[0] - corner[0];
+        double outZ = next[2] - corner[2];
+        const double inLength = length2D(inX, inZ);
+        const double outLength = length2D(outX, outZ);
+        if (inLength < CORNER_MIN_LEG || outLength < CORNER_MIN_LEG) continue;
+        inX /= inLength;
+        inZ /= inLength;
+        outX /= outLength;
+        outZ /= outLength;
+
+        // bisector pointing away from the inner side of the turn
+        double directionX = inX - outX;
+        double directionZ = inZ - outZ;
+        const double directionLength = length2D(directionX, directionZ);
+        if (directionLength < EPSILON) continue;
+        directionX /= directionLength;
+        directionZ /= directionLength;
+
+        // both legs are `offset` away from the corner at offset / cos(turn / 2)
+        const double cosHalfTurn = std::sqrt(js::max(0, (1 + inX * outX + inZ * outZ) * 0.5));
+        double distance = offset / js::max(cosHalfTurn, SQRT1_2);
+
+        // stay in the middle of the free space on the outer side
+        const Vec3 probe{corner[0] + directionX * CORNER_PROBE_DIST, corner[1], corner[2] + directionZ * CORNER_PROBE_DIST};
+
+        // the probe lies in one of the corridor polygons around the corner's
+        // portal; findNearestPoly is the (slower) fallback
+        while (pathIndex < path.size() && path[pathIndex] != point.nodeRef) pathIndex++;
+        NodeRef startRef = INVALID_NODE_REF;
+        Vec3 startPosition = probe;
+        if (pathIndex < path.size()) {
+            for (const size_t candidate : {pathIndex, pathIndex - 1, pathIndex + 1}) {
+                if (candidate >= path.size()) continue;
+                if (polyContains(navMesh, path[candidate], probe[0], probe[2]) && filter.passFilter(path[candidate], navMesh)) {
+                    startRef = path[candidate];
+                    break;
+                }
+            }
+        } else {
+            pathIndex = 0;
+        }
+        if (startRef == INVALID_NODE_REF) {
+            const FindNearestPolyResult& start =
+                findNearestPoly(scratch.nearestPoly, navMesh, probe, CORNER_PROBE_HALF_EXTENTS, filter);
+            if (!start.success) continue;
+            startRef = start.nodeRef;
+            startPosition = start.position;
+        }
+
+        const Vec3 rayEnd{corner[0] + directionX * distance * 2, corner[1], corner[2] + directionZ * distance * 2};
+        const RaycastResult& ray = raycast(navMesh, startRef, startPosition, rayEnd, filter, scratch.raycast);
+        if (ray.t < 1) {
+            const double hitX = startPosition[0] + (rayEnd[0] - startPosition[0]) * ray.t;
+            const double hitZ = startPosition[2] + (rayEnd[2] - startPosition[2]) * ray.t;
+            distance = js::min(distance, length2D(hitX - corner[0], hitZ - corner[2]) * 0.5);
+        }
+
+        point.position[0] = corner[0] + directionX * distance;
+        point.position[2] = corner[2] + directionZ * distance;
+    }
+}
+
+/** firstRef after `path` changed */
+void syncFirstRef(PathCorridor& corridor) { corridor.firstRef = corridor.path.empty() ? INVALID_NODE_REF : corridor.path[0]; }
+
 } // namespace
 
 PathCorridor create() { return PathCorridor{}; }
@@ -41,12 +155,14 @@ void reset(PathCorridor& corridor, NodeRef ref, const Vec3& position) {
     vec3::copy(corridor.position, p);
     vec3::copy(corridor.target, p);
     corridor.path.assign(1, ref);
+    syncFirstRef(corridor);
     corridor.revision++;
 }
 
 void setPath(PathCorridor& corridor, const Vec3& target, const NodeRef* path, int pathCount) {
     vec3::copy(corridor.target, target);
     corridor.path.assign(path, path + (pathCount > 0 ? pathCount : 0));
+    syncFirstRef(corridor);
     corridor.revision++;
 }
 
@@ -135,12 +251,15 @@ bool movePosition(PathCorridor& corridor, const Vec3& newPos, const NavMesh& nav
     if (corridor.path.empty()) return false;
 
     MoveAlongSurfaceResult& result =
-        moveAlongSurface(navMesh, corridor.path[0], corridor.position, newPos, filter, scratch.moveAlongSurface);
+        moveAlongSurface(navMesh, corridor.firstRef, corridor.position, newPos, filter, scratch.moveAlongSurface);
 
     if (result.success) {
-        if (mergeStartMoved(scratch.mergedPath, corridor.path, result.visited) &&
+        // staying in the first polygon keeps the path (what mergeStartMoved returns for it)
+        const bool stayed = result.visited.size() == 1 && result.visited[0] == corridor.firstRef;
+        if (!stayed && mergeStartMoved(scratch.mergedPath, corridor.path, result.visited) &&
             !pathsEqual(corridor.path, scratch.mergedPath)) {
             corridor.path.swap(scratch.mergedPath);
+            syncFirstRef(corridor);
             corridor.revision++;
         }
 
@@ -153,16 +272,26 @@ bool movePosition(PathCorridor& corridor, const Vec3& newPos, const NavMesh& nav
 }
 
 bool findCorners(const PathCorridor& corridor, const NavMesh& navMesh, int maxCorners, std::vector<StraightPathPoint>& outCorners,
-                 Scratch& scratch) {
+                 Scratch& scratch, double cornerOffset, const QueryFilter& filter) {
     if (corridor.path.empty()) return false;
 
+    // offsetting a corner needs the point after it, so one more point is requested
+    const bool offset = cornerOffset > 0 && js::isFinite(cornerOffset);
+    const int maxPoints = offset && maxCorners >= 0 ? maxCorners + 1 : maxCorners;
+
     const FindStraightPathResult& straightPathResult =
-        findStraightPath(navMesh, corridor.position, corridor.target, corridor.path.data(), int(corridor.path.size()), maxCorners,
+        findStraightPath(navMesh, corridor.position, corridor.target, corridor.path.data(), int(corridor.path.size()), maxPoints,
                          0, scratch.straightPath);
 
     if (!straightPathResult.success || straightPathResult.path.empty()) {
         outCorners.clear();
         return false;
+    }
+
+    if (offset) {
+        std::vector<StraightPathPoint>& path = scratch.straightPath.path;
+        offsetCorners(path, cornerOffset, corridor.path, navMesh, filter, scratch);
+        if (maxCorners >= 0 && path.size() > size_t(maxCorners)) path.resize(size_t(maxCorners));
     }
 
     const std::vector<StraightPathPoint>& corners = straightPathResult.path;
@@ -233,6 +362,7 @@ bool fixPathStart(PathCorridor& corridor, NodeRef safeRef, const Vec3& safePos) 
         path[1] = INVALID_NODE_REF;
     }
 
+    syncFirstRef(corridor);
     corridor.revision++;
 
     return true;
@@ -260,6 +390,7 @@ bool optimizePathTopology(PathCorridor& corridor, const NavMesh& navMesh, const 
         if (mergeStartShortcut(scratch.mergedPath, corridor.path, result.path) &&
             !pathsEqual(corridor.path, scratch.mergedPath)) {
             corridor.path.swap(scratch.mergedPath);
+            syncFirstRef(corridor);
             corridor.revision++;
         }
         return true;
@@ -299,6 +430,7 @@ bool optimizePathVisibility(PathCorridor& corridor, const Vec3& next, double pat
         if (mergeStartShortcut(scratch.mergedPath, corridor.path, result.path) &&
             !pathsEqual(corridor.path, scratch.mergedPath)) {
             corridor.path.swap(scratch.mergedPath);
+            syncFirstRef(corridor);
             corridor.revision++;
             return true;
         }

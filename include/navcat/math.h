@@ -27,16 +27,26 @@ namespace js {
 
 /** Math.min(a, b): NaN propagates and -0 is smaller than +0. */
 inline double min(double a, double b) {
+#ifdef __wasm__
+    // f64.min has exactly these semantics
+    return __builtin_wasm_min_f64(a, b);
+#else
     if (a != a || b != b) return std::numeric_limits<double>::quiet_NaN();
     if (a == b) return std::signbit(a) ? a : b;
     return a < b ? a : b;
+#endif
 }
 
 /** Math.max(a, b): NaN propagates and +0 is larger than -0. */
 inline double max(double a, double b) {
+#ifdef __wasm__
+    // f64.max has exactly these semantics
+    return __builtin_wasm_max_f64(a, b);
+#else
     if (a != a || b != b) return std::numeric_limits<double>::quiet_NaN();
     if (a == b) return std::signbit(a) ? b : a;
     return a > b ? a : b;
+#endif
 }
 
 inline double min(double a, double b, double c) { return min(min(a, b), c); }

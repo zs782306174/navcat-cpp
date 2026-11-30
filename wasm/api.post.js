@@ -7,9 +7,9 @@
 
 (() => {
     const SCRATCH_BYTES = 1 << 16;
-    const AGENT_PARAMS_LENGTH = 19;
+    const AGENT_PARAMS_LENGTH = 20;
     const AGENT_SNAPSHOT_LENGTH = 31;
-    const CROWD_CONFIG_LENGTH = 8;
+    const CROWD_CONFIG_LENGTH = 9;
     const STAGE_COUNT = 14;
     const PROFILE_LENGTH = 1 + STAGE_COUNT * 3 + 12;
     const TILE_HEADER_LENGTH = 14;
@@ -495,17 +495,20 @@
             oa.adaptiveDivs,
             oa.adaptiveRings,
             oa.adaptiveDepth,
+            params.cornerOffset ?? 0,
         ];
         writeF64(ptr, values, AGENT_PARAMS_LENGTH);
     };
 
-    const CONFIG_KEYS = [
-        'maxIterationsPerUpdate',
-        'maxIterationsPerAgent',
-        'quickSearchIterations',
-        'maxObstacleAvoidanceNeighbors',
-        'maxAvoidanceSamplesPerUpdate',
-    ];
+    /** crowd property -> index in the config layout */
+    const CONFIG_KEYS = {
+        maxIterationsPerUpdate: 0,
+        maxIterationsPerAgent: 1,
+        quickSearchIterations: 2,
+        maxObstacleAvoidanceNeighbors: 3,
+        maxAvoidanceSamplesPerUpdate: 4,
+        maxCollisionIterations: 8,
+    };
 
     class Crowd {
         constructor(ptr) {
@@ -711,7 +714,7 @@
         }
     }
 
-    CONFIG_KEYS.forEach((key, index) => {
+    for (const [key, index] of Object.entries(CONFIG_KEYS)) {
         Object.defineProperty(Crowd.prototype, key, {
             get() {
                 return this._config()[index];
@@ -720,14 +723,14 @@
                 this._setConfigValue(index, value);
             },
         });
-    });
+    }
 
     const createCrowd = (maxAgentRadius, options = {}) => {
         const crowd = new Crowd(_navcat_crowd_create(maxAgentRadius));
         const config = crowd._config();
-        CONFIG_KEYS.forEach((key, index) => {
+        for (const [key, index] of Object.entries(CONFIG_KEYS)) {
             if (options[key] !== undefined) config[index] = options[key];
-        });
+        }
         if (options.agentPlacementHalfExtents) {
             config[5] = options.agentPlacementHalfExtents[0];
             config[6] = options.agentPlacementHalfExtents[1];

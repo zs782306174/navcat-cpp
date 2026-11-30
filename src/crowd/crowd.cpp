@@ -18,7 +18,6 @@ constexpr double VISIBILITY_OPTIMIZATION_INTERVAL = 0.1;
 constexpr double CORRIDOR_MOVE_EPSILON_SQR = 1e-12;
 /** seconds */
 constexpr double OPT_TIME_THR = 0.5;
-constexpr int MAX_COLLISION_ITERATIONS = 24;
 constexpr double COLLISION_EPSILON = 1e-6;
 /** Grids with more cells are treated as degenerate: such sizes give NaN dims (no neighbours) or an allocation that cannot
  * succeed. */
@@ -26,6 +25,12 @@ constexpr double MAX_GRID_CELLS = double(1 << 28);
 /** Cap for the normalized avoidance neighbour count; anything near this cannot be allocated. */
 constexpr double MAX_AVOIDANCE_NEIGHBORS = double(1 << 30);
 constexpr int OBSTACLE_AVOIDANCE_SEGMENTS = 32;
+/** neighbour search: the agent's own cell first, then the 8 around it */
+constexpr int32_t BLOCK_CELL_X[9] = {0, -1, 0, 1, -1, 1, -1, 0, 1};
+constexpr int32_t BLOCK_CELL_Z[9] = {0, -1, -1, -1, 0, 0, 1, 1, 1};
+/** collision pairs: the 4 cells of the 3x3 block after a cell, so each pair of cells is visited once */
+constexpr int32_t FORWARD_CELL_X[4] = {1, -1, 0, 1};
+constexpr int32_t FORWARD_CELL_Z[4] = {0, 1, 1, 1};
 
 /** performance.now(): milliseconds */
 double now() {
@@ -36,6 +41,9 @@ double now() {
     return std::chrono::duration<double, std::milli>(clock::now().time_since_epoch()).count();
 #endif
 }
+
+/** sqrt(x * x + z * z): deterministic, and cheaper than the exact js::hypot this code does not need */
+inline double length2D(double x, double z) { return std::sqrt(x * x + z * z); }
 
 double normalizeMaxAvoidanceSamples(double value) { return js::isFinite(value) ? js::max(0, std::floor(value)) : INF; }
 
@@ -48,12 +56,21 @@ int32_t avoidanceNeighborLimit(double value) {
     return int32_t(normalized > MAX_AVOIDANCE_NEIGHBORS ? MAX_AVOIDANCE_NEIGHBORS : normalized);
 }
 
+/** maxCollisionIterations: non-finite → the default, else max(0, floor) */
+int collisionIterationLimit(double value) {
+    if (!js::isFinite(value)) return int(crowd::DEFAULT_MAX_COLLISION_ITERATIONS);
+    if (!(value > 0)) return 0;
+    return value >= 2147483647.0 ? 2147483647 : int(std::floor(value));
+}
+
 double normalizeObstacleAvoidanceUpdateInterval(double value) { return js::isFinite(value) ? js::max(1, std::floor(value)) : 1; }
 
 /** `pathOptimizationRange` if set, else `radius * 30.0`; a negative or NaN value means unset */
 double resolvePathOptimizationRange(const AgentParams& params) {
     return params.pathOptimizationRange >= 0 ? params.pathOptimizationRange : params.radius * 30.0;
 }
+
+double normalizeCornerOffset(double value) { return js::isFinite(value) && value > 0 ? value : 0; }
 
 /**
  * maxIterations is a double (possibly fractional or huge). Returns the int
@@ -114,6 +131,8 @@ void resetUpdateProfile(CrowdUpdateProfile& profile) {
 
 Crowd::Crowd(double radius) : maxAgentRadius(radius), agentPlacementHalfExtents{radius, radius, radius} {
     crowd::createAgentSoA(store_);
+    avoidanceQuery_ = obstacle_avoidance::createObstacleAvoidanceQuery(avoidanceNeighborLimit(maxObstacleAvoidanceNeighbors),
+                                                                       OBSTACLE_AVOIDANCE_SEGMENTS);
 }
 
 int32_t Crowd::slotOf(int32_t id) const {
@@ -140,18 +159,18 @@ int32_t Crowd::addAgent(const NavMesh& navMesh, const Vec3& position, const Agen
     crowd::AgentData agent;
     agent.height = params.height;
     agent.pathOptimizationRange = resolvePathOptimizationRange(params);
+    agent.cornerOffset = normalizeCornerOffset(params.cornerOffset);
     agent.queryFilter = params.queryFilter;
     agent.obstacleAvoidance = params.obstacleAvoidance;
-    agent.obstacleAvoidanceUpdateInterval = normalizeObstacleAvoidanceUpdateInterval(params.obstacleAvoidanceUpdateInterval);
-    agent.obstacleAvoidanceUpdateTick = 0;
-    agent.obstacleAvoidanceQuery = obstacle_avoidance::createObstacleAvoidanceQuery(
-        avoidanceNeighborLimit(maxObstacleAvoidanceNeighbors), OBSTACLE_AVOIDANCE_SEGMENTS);
     agent.syncedUpdateFlags = params.updateFlags;
 
     // registerAgent copies the initial Agent (original position, WALKING) into the store
     const int32_t slot = crowd::registerAgent(store_, agentId, initialPosition, params);
     agents_.push_back(std::move(agent));
+    corridors_.emplace_back();
     crowd::AgentData& added = agents_[size_t(slot)];
+    store_.avoidanceUpdateInterval[size_t(slot)] =
+        normalizeObstacleAvoidanceUpdateInterval(params.obstacleAvoidanceUpdateInterval);
 
     // find nearest position on navmesh and place the agent there
     findNearestPoly(nearestPolyResult_, navMesh, initialPosition, agentPlacementHalfExtents, added.queryFilter);
@@ -170,7 +189,7 @@ int32_t Crowd::addAgent(const NavMesh& navMesh, const Vec3& position, const Agen
     store_.positionX[s] = nearestPos[0];
     store_.positionY[s] = nearestPos[1];
     store_.positionZ[s] = nearestPos[2];
-    path_corridor::reset(added.corridor, nearestRef, nearestPos);
+    path_corridor::reset(corridors_[size_t(slot)], nearestRef, nearestPos);
 
     // set agent state based on whether we found a valid polygon
     // (registerAgent already marked the active lists dirty)
@@ -179,7 +198,15 @@ int32_t Crowd::addAgent(const NavMesh& navMesh, const Vec3& position, const Agen
     return agentId;
 }
 
-bool Crowd::removeAgent(int32_t id) { return crowd::unregisterAgent(store_, agents_, id); }
+bool Crowd::removeAgent(int32_t id) {
+    const int32_t slot = slotOf(id);
+    if (slot < 0) return false;
+    // unregisterAgent moves the last slot into the removed one; the corridors follow
+    const size_t lastSlot = corridors_.size() - 1;
+    if (size_t(slot) != lastSlot) corridors_[size_t(slot)] = std::move(corridors_[lastSlot]);
+    corridors_.pop_back();
+    return crowd::unregisterAgent(store_, agents_, id);
+}
 
 bool Crowd::requestMoveTarget(int32_t id, NodeRef targetRef, const Vec3& targetPos) {
     const int32_t slot = slotOf(id);
@@ -187,7 +214,7 @@ bool Crowd::requestMoveTarget(int32_t id, NodeRef targetRef, const Vec3& targetP
     crowd::AgentData& agent = agents_[size_t(slot)];
     const size_t s = size_t(slot);
 
-    agent.targetRef = targetRef;
+    store_.targetRef[s] = targetRef;
     store_.targetPositionX[s] = targetPos[0];
     store_.targetPositionY[s] = targetPos[1];
     store_.targetPositionZ[s] = targetPos[2];
@@ -195,9 +222,9 @@ bool Crowd::requestMoveTarget(int32_t id, NodeRef targetRef, const Vec3& targetP
     // if the agent already has a corridor path, this is a replan
     agent.targetReplan = false;
     store_.targetState[s] = AgentTargetState::REQUESTING;
-    agent.targetPathIsPartial = false;
-    agent.targetReached = false;
-    agent.targetPathfindingTime = 0; // reset timer for new request
+    store_.targetPathIsPartial[s] = 0;
+    store_.targetReached[s] = 0;
+    store_.targetPathfindingTime[s] = 0; // reset timer for new request
 
     return true;
 }
@@ -207,7 +234,7 @@ void Crowd::requestMoveTargetReplan(int32_t slot) {
     crowd::AgentData& agent = agents_[size_t(slot)];
     agent.targetReplan = true;
     store_.targetState[size_t(slot)] = AgentTargetState::REQUESTING;
-    agent.targetReached = false;
+    store_.targetReached[size_t(slot)] = 0;
 }
 
 bool Crowd::requestMoveVelocity(int32_t id, const Vec3& velocity) {
@@ -221,8 +248,8 @@ bool Crowd::requestMoveVelocity(int32_t id, const Vec3& velocity) {
     store_.targetPositionZ[s] = velocity[2];
     store_.targetState[s] = AgentTargetState::VELOCITY;
     agent.targetReplan = false;
-    agent.targetRef = INVALID_NODE_REF;
-    agent.targetReached = false;
+    store_.targetRef[s] = INVALID_NODE_REF;
+    store_.targetReached[s] = 0;
 
     return true;
 }
@@ -233,7 +260,7 @@ bool Crowd::resetMoveTarget(int32_t id) {
     crowd::AgentData& agent = agents_[size_t(slot)];
     const size_t s = size_t(slot);
 
-    agent.targetRef = crowd::NULL_NODE_REF;
+    store_.targetRef[s] = crowd::NULL_NODE_REF;
     store_.targetPositionX[s] = 0;
     store_.targetPositionY[s] = 0;
     store_.targetPositionZ[s] = 0;
@@ -245,8 +272,8 @@ bool Crowd::resetMoveTarget(int32_t id) {
     vec3::set(agent.frozenMotion.desiredVelocity, 0, 0, 0);
     agent.targetReplan = false;
     store_.targetState[s] = AgentTargetState::NONE;
-    agent.targetPathIsPartial = false;
-    agent.targetReached = false;
+    store_.targetPathIsPartial[s] = 0;
+    store_.targetReached[s] = 0;
 
     return true;
 }
@@ -270,9 +297,15 @@ bool Crowd::setAgentParams(int32_t id, const AgentParams& params) {
 
     agent.height = params.height;
     agent.pathOptimizationRange = resolvePathOptimizationRange(params);
+    const double cornerOffset = normalizeCornerOffset(params.cornerOffset);
+    if (agent.cornerOffset != cornerOffset) {
+        agent.cornerOffset = cornerOffset;
+        // recompute the corners on the next update
+        store_.cornerCorridorRevision[s] = -1;
+    }
     agent.queryFilter = params.queryFilter;
     agent.obstacleAvoidance = params.obstacleAvoidance;
-    agent.obstacleAvoidanceUpdateInterval = normalizeObstacleAvoidanceUpdateInterval(params.obstacleAvoidanceUpdateInterval);
+    store_.avoidanceUpdateInterval[s] = normalizeObstacleAvoidanceUpdateInterval(params.obstacleAvoidanceUpdateInterval);
     return true;
 }
 
@@ -355,25 +388,25 @@ bool Crowd::getAgent(int32_t id, AgentSnapshot& out) const {
     out.updateFlags = store_.updateFlags[s];
     out.state = store_.state[s];
     out.targetState = store_.targetState[s];
-    out.targetRefIsNull = agent.targetRef == crowd::NULL_NODE_REF;
-    out.targetRef = out.targetRefIsNull ? INVALID_NODE_REF : agent.targetRef;
+    out.targetRefIsNull = store_.targetRef[s] == crowd::NULL_NODE_REF;
+    out.targetRef = out.targetRefIsNull ? INVALID_NODE_REF : store_.targetRef[s];
     out.targetReplan = agent.targetReplan;
-    out.targetPathIsPartial = agent.targetPathIsPartial;
-    out.targetReached = agent.targetReached;
-    out.targetPathfindingTime = agent.targetPathfindingTime;
-    out.topologyOptTime = agent.topologyOptTime;
-    out.obstacleAvoidanceUpdateInterval = agent.obstacleAvoidanceUpdateInterval;
+    out.targetPathIsPartial = store_.targetPathIsPartial[s] != 0;
+    out.targetReached = store_.targetReached[s] != 0;
+    out.targetPathfindingTime = store_.targetPathfindingTime[s];
+    out.topologyOptTime = store_.topologyOptTime[s];
+    out.obstacleAvoidanceUpdateInterval = store_.avoidanceUpdateInterval[s];
     return true;
 }
 
 const path_corridor::PathCorridor* Crowd::agentCorridor(int32_t id) const {
     const int32_t slot = slotOf(id);
-    return slot < 0 ? nullptr : &agents_[size_t(slot)].corridor;
+    return slot < 0 ? nullptr : &corridors_[size_t(slot)];
 }
 
 const std::vector<NodeRef>* Crowd::agentCorridorPath(int32_t id) const {
     const int32_t slot = slotOf(id);
-    return slot < 0 ? nullptr : &agents_[size_t(slot)].corridor.path;
+    return slot < 0 ? nullptr : &corridors_[size_t(slot)].path;
 }
 
 const std::vector<StraightPathPoint>* Crowd::agentCorners(int32_t id) const {
@@ -384,11 +417,6 @@ const std::vector<StraightPathPoint>* Crowd::agentCorners(int32_t id) const {
 const local_boundary::LocalBoundary* Crowd::agentBoundary(int32_t id) const {
     const int32_t slot = slotOf(id);
     return slot < 0 ? nullptr : &agents_[size_t(slot)].boundary;
-}
-
-const obstacle_avoidance::ObstacleAvoidanceQuery* Crowd::agentObstacleAvoidanceQuery(int32_t id) const {
-    const int32_t slot = slotOf(id);
-    return slot < 0 ? nullptr : &agents_[size_t(slot)].obstacleAvoidanceQuery;
 }
 
 int Crowd::agentNeighbors(int32_t id, std::vector<int32_t>& ids, std::vector<double>& distSqr) const {
@@ -479,7 +507,7 @@ void Crowd::cacheSharedPath(const NavMesh& navMesh, const QueryFilter& filter, N
 
 bool Crowd::applyCompletedPath(int32_t slot, const NavMesh& navMesh, const std::vector<NodeRef>& newPath, bool partial) {
     crowd::AgentData& agent = agents_[size_t(slot)];
-    const std::vector<NodeRef>& currentPath = agent.corridor.path;
+    const std::vector<NodeRef>& currentPath = corridors_[size_t(slot)].path;
     const size_t currentPathCount = currentPath.size();
 
     if (currentPathCount == 0 || newPath.empty() || currentPath[currentPathCount - 1] != newPath[0]) {
@@ -502,7 +530,7 @@ bool Crowd::applyCompletedPath(int32_t slot, const NavMesh& navMesh, const std::
     }
 
     Vec3 targetPosition = storeTargetPosition(slot);
-    if (mergedPath.back() != agent.targetRef) {
+    if (mergedPath.back() != store_.targetRef[size_t(slot)]) {
         GetClosestPointOnPolyResult closestPointResult;
         const GetClosestPointOnPolyResult& closestPoint =
             getClosestPointOnPoly(closestPointResult, navMesh, mergedPath.back(), storeTargetPosition(slot));
@@ -511,24 +539,23 @@ bool Crowd::applyCompletedPath(int32_t slot, const NavMesh& navMesh, const std::
         partial = true;
     }
 
-    path_corridor::setPath(agent.corridor, targetPosition, mergedPath);
-    local_boundary::resetLocalBoundary(agent.boundary);
+    path_corridor::setPath(corridors_[size_t(slot)], targetPosition, mergedPath);
     store_.targetState[size_t(slot)] = AgentTargetState::VALID;
-    agent.targetPathfindingTime = 0;
-    agent.targetPathIsPartial = partial;
+    store_.targetPathfindingTime[size_t(slot)] = 0;
+    store_.targetPathIsPartial[size_t(slot)] = partial ? 1 : 0;
     agent.targetReplan = false;
-    agent.targetReached = false;
+    store_.targetReached[size_t(slot)] = 0;
     return true;
 }
 
 void Crowd::retryOrFailPath(int32_t slot) {
-    crowd::AgentData& agent = agents_[size_t(slot)];
-    if (agent.targetRef != crowd::NULL_NODE_REF) {
-        store_.targetState[size_t(slot)] = AgentTargetState::REQUESTING;
+    const size_t s = size_t(slot);
+    if (store_.targetRef[s] != crowd::NULL_NODE_REF) {
+        store_.targetState[s] = AgentTargetState::REQUESTING;
     } else {
-        store_.targetState[size_t(slot)] = AgentTargetState::FAILED;
-        agent.targetPathfindingTime = 0;
-        agent.targetPathIsPartial = false;
+        store_.targetState[s] = AgentTargetState::FAILED;
+        store_.targetPathfindingTime[s] = 0;
+        store_.targetPathIsPartial[s] = 0;
     }
 }
 
@@ -555,18 +582,24 @@ void Crowd::syncActiveSlots() {
 void Crowd::checkPathValidity(const NavMesh& navMesh, double deltaTime) {
     crowd::AgentStore& store = store_;
     const int64_t navMeshRevision = int64_t(navMesh.revision);
+    // A path is checked when its agent plans. After a navmesh change every path
+    // is checked in the same update, so no agent keeps walking on a removed polygon.
+    const bool navMeshChanged = checkedNavMesh_ != &navMesh || checkedNavMeshRevision_ != navMeshRevision;
+    checkedNavMesh_ = &navMesh;
+    checkedNavMeshRevision_ = navMeshRevision;
 
     for (int32_t activeIndex = 0; activeIndex < store.walkingCount; activeIndex++) {
         const int32_t slot = store.walkingSlots[size_t(activeIndex)];
         const size_t s = size_t(slot);
+
+        store.targetPathfindingTime[s] += deltaTime;
+        if (!navMeshChanged && store.planning[s] == 0) continue;
+
         crowd::AgentData& agent = agents_[s];
-
-        agent.targetPathfindingTime += deltaTime;
-
         bool replan = false;
 
         // first check that the current location is valid
-        const NodeRef agentNodeRef = agent.corridor.path.empty() ? INVALID_NODE_REF : agent.corridor.path[0];
+        const NodeRef agentNodeRef = corridors_[s].path.empty() ? INVALID_NODE_REF : corridors_[s].path[0];
 
         if (!isValidNodeRef(navMesh, agentNodeRef)) {
             const Vec3 position = storePosition(slot);
@@ -587,13 +620,13 @@ void Crowd::checkPathValidity(const NavMesh& navMesh, double deltaTime) {
                 // set for a rebuild
                 store.state[s] = AgentState::INVALID;
                 store.activeSlotsDirty = true;
-                path_corridor::reset(agent.corridor, INVALID_NODE_REF, position);
+                path_corridor::reset(corridors_[s], INVALID_NODE_REF, position);
                 local_boundary::resetLocalBoundary(agent.boundary);
 
                 continue;
             }
 
-            path_corridor::fixPathStart(agent.corridor, nearestPolyResult.nodeRef, nearestPolyResult.position);
+            path_corridor::fixPathStart(corridors_[s], nearestPolyResult.nodeRef, nearestPolyResult.position);
             local_boundary::resetLocalBoundary(agent.boundary);
             store.positionX[s] = nearestPolyResult.position[0];
             store.positionY[s] = nearestPolyResult.position[1];
@@ -609,8 +642,9 @@ void Crowd::checkPathValidity(const NavMesh& navMesh, double deltaTime) {
 
         // try to recover move request position
         if (store.targetState[s] != AgentTargetState::NONE && store.targetState[s] != AgentTargetState::FAILED) {
-            if (agent.targetRef == crowd::NULL_NODE_REF || !isValidNodeRef(navMesh, agent.targetRef) ||
-                !agent.queryFilter.passFilter(agent.targetRef, navMesh)) {
+            const NodeRef targetRef = store.targetRef[s];
+            if (targetRef == crowd::NULL_NODE_REF || !isValidNodeRef(navMesh, targetRef) ||
+                !agent.queryFilter.passFilter(targetRef, navMesh)) {
                 // current target is not valid, try to reposition
                 const FindNearestPolyResult& nearestPolyResult = findNearestPoly(
                     nearestPolyResult_, navMesh, storeTargetPosition(slot), agentPlacementHalfExtents, agent.queryFilter);
@@ -618,11 +652,11 @@ void Crowd::checkPathValidity(const NavMesh& navMesh, double deltaTime) {
                 if (!nearestPolyResult.success) {
                     // could not find location in navmesh, set agent state to invalid
                     store.targetState[s] = AgentTargetState::NONE;
-                    agent.targetRef = crowd::NULL_NODE_REF;
-                    path_corridor::reset(agent.corridor, INVALID_NODE_REF, storePosition(slot));
+                    store.targetRef[s] = crowd::NULL_NODE_REF;
+                    path_corridor::reset(corridors_[s], INVALID_NODE_REF, storePosition(slot));
                 } else {
                     // target poly became invalid, update to nearest valid poly
-                    agent.targetRef = nearestPolyResult.nodeRef;
+                    store.targetRef[s] = nearestPolyResult.nodeRef;
                     store.targetPositionX[s] = nearestPolyResult.position[0];
                     store.targetPositionY[s] = nearestPolyResult.position[1];
                     store.targetPositionZ[s] = nearestPolyResult.position[2];
@@ -634,15 +668,14 @@ void Crowd::checkPathValidity(const NavMesh& navMesh, double deltaTime) {
         // Revalidate the look-ahead only when the corridor/NavMesh changed, or
         // until an invalid corridor has been repaired. This avoids scanning up
         // to CHECK_LOOKAHEAD nodes on every frame for stable paths.
-        const int64_t corridorRevision = agent.corridor.revision;
+        const int64_t corridorRevision = corridors_[s].revision;
         const bool validationIsCurrent = store.pathValidationCorridorRevision[s] == corridorRevision &&
                                          store.pathValidationNavMeshRevision[s] == navMeshRevision &&
                                          store.pathValidationFilters[s] == int64_t(agent.queryFilter.id) &&
                                          store.pathValidationValid[s] != 0;
 
         if (!validationIsCurrent) {
-            const bool corridorValid =
-                path_corridor::corridorIsValid(agent.corridor, CHECK_LOOKAHEAD, navMesh, agent.queryFilter);
+            const bool corridorValid = path_corridor::corridorIsValid(corridors_[s], CHECK_LOOKAHEAD, navMesh, agent.queryFilter);
             store.pathValidationCorridorRevision[s] = corridorRevision;
             store.pathValidationNavMeshRevision[s] = navMeshRevision;
             store.pathValidationFilters[s] = int64_t(agent.queryFilter.id);
@@ -654,9 +687,9 @@ void Crowd::checkPathValidity(const NavMesh& navMesh, double deltaTime) {
 
         // if the end of the path is near and it is not the requested location, replan
         if (store.targetState[s] == AgentTargetState::VALID) {
-            const std::vector<NodeRef>& path = agent.corridor.path;
-            if (agent.targetPathfindingTime > TARGET_REPLAN_DELAY_SECONDS && path.size() < size_t(CHECK_LOOKAHEAD) &&
-                (path.empty() || path.back() != agent.targetRef)) {
+            const std::vector<NodeRef>& path = corridors_[s].path;
+            if (store.targetPathfindingTime[s] > TARGET_REPLAN_DELAY_SECONDS && path.size() < size_t(CHECK_LOOKAHEAD) &&
+                (path.empty() || path.back() != store.targetRef[s])) {
                 replan = true;
             }
         }
@@ -676,22 +709,22 @@ void Crowd::updateTopologyOptimization(const NavMesh& navMesh, double deltaTime)
     for (int32_t activeIndex = 0; activeIndex < store_.walkingCount; activeIndex++) {
         const int32_t slot = store_.walkingSlots[size_t(activeIndex)];
         const size_t s = size_t(slot);
-        crowd::AgentData& agent = agents_[s];
         if (store_.targetState[s] == AgentTargetState::NONE || store_.targetState[s] == AgentTargetState::VELOCITY) continue;
         if ((store_.updateFlags[s] & CrowdUpdateFlags::OPTIMIZE_TOPO) == 0) continue;
 
-        agent.topologyOptTime += deltaTime;
+        store_.topologyOptTime[s] += deltaTime;
 
-        if (agent.topologyOptTime >= OPT_TIME_THR && agent.topologyOptTime > selectedTime) {
+        if (store_.topologyOptTime[s] >= OPT_TIME_THR && store_.topologyOptTime[s] > selectedTime) {
             selectedSlot = slot;
-            selectedTime = agent.topologyOptTime;
+            selectedTime = store_.topologyOptTime[s];
         }
     }
 
     if (selectedSlot >= 0) {
         crowd::AgentData& selectedAgent = agents_[size_t(selectedSlot)];
-        path_corridor::optimizePathTopology(selectedAgent.corridor, navMesh, selectedAgent.queryFilter, corridorScratch_);
-        selectedAgent.topologyOptTime = 0;
+        path_corridor::optimizePathTopology(corridors_[size_t(selectedSlot)], navMesh, selectedAgent.queryFilter,
+                                            corridorScratch_);
+        store_.topologyOptTime[size_t(selectedSlot)] = 0;
     }
 }
 
@@ -710,7 +743,7 @@ void Crowd::updateMoveRequests(const NavMesh& navMesh, double deltaTime) {
         // increment here, matching the legacy update order without making a
         // newly requested target age twice in a single frame.
         if (targetState == AgentTargetState::WAITING_FOR_PATH) {
-            agents_[size_t(slot)].targetPathfindingTime += deltaTime;
+            store.targetPathfindingTime[size_t(slot)] += deltaTime;
         }
         if (targetState == AgentTargetState::WAITING_FOR_QUEUE || targetState == AgentTargetState::WAITING_FOR_PATH) {
             hasContinuedSearch = true;
@@ -725,21 +758,20 @@ void Crowd::updateMoveRequests(const NavMesh& navMesh, double deltaTime) {
         const size_t s = size_t(slot);
         crowd::AgentData& agent = agents_[s];
         if (store.state[s] == AgentState::INVALID || store.targetState[s] == AgentTargetState::NONE ||
-            store.targetState[s] == AgentTargetState::VELOCITY || agent.targetRef == crowd::NULL_NODE_REF) {
+            store.targetState[s] == AgentTargetState::VELOCITY || store.targetRef[s] == crowd::NULL_NODE_REF) {
             continue;
         }
 
         if (store.targetState[s] == AgentTargetState::REQUESTING) {
-            const NodeRef startRef = agent.corridor.path.empty() ? INVALID_NODE_REF : agent.corridor.path[0];
+            const NodeRef startRef = corridors_[s].path.empty() ? INVALID_NODE_REF : corridors_[s].path[0];
             const Vec3 targetPosition = storeTargetPosition(slot);
             const std::vector<NodeRef>* sharedPath =
-                getSharedPath(navMesh, agent.queryFilter, startRef, agent.targetRef, targetPosition);
+                getSharedPath(navMesh, agent.queryFilter, startRef, store.targetRef[s], targetPosition);
             if (sharedPath) {
-                path_corridor::setPath(agent.corridor, targetPosition, *sharedPath);
-                local_boundary::resetLocalBoundary(agent.boundary);
+                path_corridor::setPath(corridors_[s], targetPosition, *sharedPath);
                 store.targetState[s] = AgentTargetState::VALID;
-                agent.targetPathfindingTime = 0;
-                agent.targetPathIsPartial = false;
+                store.targetPathfindingTime[s] = 0;
+                store.targetPathIsPartial[s] = 0;
                 agent.targetReplan = false;
                 continue;
             }
@@ -749,7 +781,7 @@ void Crowd::updateMoveRequests(const NavMesh& navMesh, double deltaTime) {
             const Vec3 position = storePosition(slot);
 
             // init the pathfinding query and state
-            initSlicedFindNodePath(navMesh, agent.slicedQuery, startRef, agent.targetRef, position, targetPosition,
+            initSlicedFindNodePath(navMesh, agent.slicedQuery, startRef, store.targetRef[s], position, targetPosition,
                                    agent.queryFilter);
 
             // quick search
@@ -760,8 +792,8 @@ void Crowd::updateMoveRequests(const NavMesh& navMesh, double deltaTime) {
 
             // finalize the partial path from quick search
             if (agent.targetReplan) {
-                finalizeSlicedFindNodePathPartial(navMesh, agent.slicedQuery, agent.corridor.path.data(),
-                                                  int(agent.corridor.path.size()), pathResult_);
+                finalizeSlicedFindNodePathPartial(navMesh, agent.slicedQuery, corridors_[s].path.data(),
+                                                  int(corridors_[s].path.size()), pathResult_);
             } else {
                 finalizeSlicedFindNodePath(navMesh, agent.slicedQuery, pathResult_);
             }
@@ -773,7 +805,7 @@ void Crowd::updateMoveRequests(const NavMesh& navMesh, double deltaTime) {
             // if we got a path from the quick search
             if (reqPathCount > 0) {
                 // check if this is a partial path (didn't reach target)
-                if (reqPath[reqPathCount - 1] != agent.targetRef) {
+                if (reqPath[reqPathCount - 1] != store.targetRef[s]) {
                     // partial path - constrain target position inside the last polygon
                     GetClosestPointOnPolyResult closestPointResult;
                     const GetClosestPointOnPolyResult& closestPoint =
@@ -784,30 +816,29 @@ void Crowd::updateMoveRequests(const NavMesh& navMesh, double deltaTime) {
                     } else {
                         // failed to constrain position, fall back to current position
                         reqPos = position;
-                        reqPath[0] = agent.corridor.path[0];
+                        reqPath[0] = corridors_[s].path[0];
                         reqPath.resize(1);
                     }
                 }
             } else {
                 // could not find any path, start the request from current location
                 reqPos = position;
-                reqPath.assign(1, agent.corridor.path.empty() ? INVALID_NODE_REF : agent.corridor.path[0]);
+                reqPath.assign(1, corridors_[s].path.empty() ? INVALID_NODE_REF : corridors_[s].path[0]);
             }
 
             // immediately set the corridor with the partial path
-            path_corridor::setPath(agent.corridor, reqPos, reqPath);
-            local_boundary::resetLocalBoundary(agent.boundary);
+            path_corridor::setPath(corridors_[s], reqPos, reqPath);
             // (reqPath may have been truncated, in which case the target was not reached)
             const bool quickSearchReachedTarget =
-                reqPathCount > 0 && reqPathCount - 1 < reqPath.size() && reqPath[reqPathCount - 1] == agent.targetRef;
-            agent.targetPathIsPartial = reqPathCount > 0 && !quickSearchReachedTarget;
+                reqPathCount > 0 && reqPathCount - 1 < reqPath.size() && reqPath[reqPathCount - 1] == store.targetRef[s];
+            store.targetPathIsPartial[s] = reqPathCount > 0 && !quickSearchReachedTarget ? 1 : 0;
 
             // check if we reached the target with the quick search
             if (quickSearchReachedTarget) {
                 // reached target - we're done!
-                cacheSharedPath(navMesh, agent.queryFilter, startRef, agent.targetRef, targetPosition, reqPath);
+                cacheSharedPath(navMesh, agent.queryFilter, startRef, store.targetRef[s], targetPosition, reqPath);
                 store.targetState[s] = AgentTargetState::VALID;
-                agent.targetPathfindingTime = 0;
+                store.targetPathfindingTime[s] = 0;
                 agent.targetReplan = false;
             } else {
                 // partial path - queue for full pathfinding
@@ -824,24 +855,24 @@ void Crowd::updateMoveRequests(const NavMesh& navMesh, double deltaTime) {
         if (store.targetState[s] == AgentTargetState::WAITING_FOR_QUEUE) {
             // initialize the full pathfinding query once when entering WAITING_FOR_PATH
             // start from the last polygon in the corridor (where partial path ended)
-            const std::vector<NodeRef>& corridorPath = agent.corridor.path;
+            const std::vector<NodeRef>& corridorPath = corridors_[s].path;
             const NodeRef startRef = corridorPath.empty() ? INVALID_NODE_REF : corridorPath.back();
 
             const std::vector<NodeRef>* sharedPath =
-                getSharedPath(navMesh, agent.queryFilter, startRef, agent.targetRef, storeTargetPosition(slot));
+                getSharedPath(navMesh, agent.queryFilter, startRef, store.targetRef[s], storeTargetPosition(slot));
             if (sharedPath) {
                 if (!applyCompletedPath(slot, navMesh, *sharedPath, false)) retryOrFailPath(slot);
                 continue;
             }
 
-            initSlicedFindNodePath(navMesh, agent.slicedQuery, startRef, agent.targetRef, agent.corridor.target,
+            initSlicedFindNodePath(navMesh, agent.slicedQuery, startRef, store.targetRef[s], corridors_[s].target,
                                    storeTargetPosition(slot), agent.queryFilter);
 
             store.targetState[s] = AgentTargetState::WAITING_FOR_PATH;
             store.pathfindingSlots[size_t(pathfindingAgentCount++)] = slot;
         } else if (store.targetState[s] == AgentTargetState::WAITING_FOR_PATH) {
             const std::vector<NodeRef>* sharedPath = getSharedPath(navMesh, agent.queryFilter, agent.slicedQuery.startNodeRef,
-                                                                   agent.targetRef, storeTargetPosition(slot));
+                                                                   store.targetRef[s], storeTargetPosition(slot));
             if (sharedPath) {
                 if (!applyCompletedPath(slot, navMesh, *sharedPath, false)) retryOrFailPath(slot);
                 continue;
@@ -853,9 +884,9 @@ void Crowd::updateMoveRequests(const NavMesh& navMesh, double deltaTime) {
     // sort agents by targetReplanTime (longest waiting gets priority)
     for (int32_t index = 1; index < pathfindingAgentCount; index++) {
         const int32_t slot = store.pathfindingSlots[size_t(index)];
-        const double time = agents_[size_t(slot)].targetPathfindingTime;
+        const double time = store.targetPathfindingTime[size_t(slot)];
         int32_t insertAt = index;
-        while (insertAt > 0 && agents_[size_t(store.pathfindingSlots[size_t(insertAt - 1)])].targetPathfindingTime < time) {
+        while (insertAt > 0 && store.targetPathfindingTime[size_t(store.pathfindingSlots[size_t(insertAt - 1)])] < time) {
             store.pathfindingSlots[size_t(insertAt)] = store.pathfindingSlots[size_t(insertAt - 1)];
             insertAt--;
         }
@@ -882,8 +913,8 @@ void Crowd::updateMoveRequests(const NavMesh& navMesh, double deltaTime) {
         if ((query.status & SlicedFindNodePathStatusFlags::FAILURE) != 0) {
             // pathfinding failed
             store.targetState[s] = AgentTargetState::FAILED;
-            agent.targetPathfindingTime = 0;
-            agent.targetPathIsPartial = false;
+            store.targetPathfindingTime[s] = 0;
+            store.targetPathIsPartial[s] = 0;
         } else if ((query.status & SlicedFindNodePathStatusFlags::SUCCESS) != 0) {
             const bool partial = (query.status & SlicedFindNodePathStatusFlags::PARTIAL_RESULT) != 0;
             const NodeRef startRef = query.startNodeRef;
@@ -901,67 +932,27 @@ void Crowd::updateMoveRequests(const NavMesh& navMesh, double deltaTime) {
     }
 }
 
-void Crowd::buildSpecializedNeighborBuffers(int32_t maxAvoidanceNeighbors) {
+void Crowd::selectPlanningAgents() {
     crowd::AgentStore& store = store_;
-    crowd::ensureAvoidanceNeighborCapacity(store, int64_t(store.walkingCount) * maxAvoidanceNeighbors);
 
-    int32_t avoidanceNeighborCount = 0;
-
-    fillInt(store.avoidanceNeighborCounts, 0, store.count, 0);
+    for (int32_t slot = 0; slot < store.count; slot++) store.planning[size_t(slot)] = 1;
     for (int32_t activeIndex = 0; activeIndex < store.walkingCount; activeIndex++) {
-        const int32_t slot = store.walkingSlots[size_t(activeIndex)];
-        const int32_t avoidanceStart = avoidanceNeighborCount;
-        store.avoidanceNeighborStarts[size_t(slot)] = avoidanceStart;
-
-        int32_t avoidanceCount = 0;
-        const int32_t neighborStart = store.neighborStarts[size_t(slot)];
-        const int32_t neighborEnd = neighborStart + store.neighborCounts[size_t(slot)];
-
-        for (int32_t neighborIndex = neighborStart; neighborIndex < neighborEnd; neighborIndex++) {
-            const int32_t neighborSlot = store.neighborSlots[size_t(neighborIndex)];
-            const double distance = store.neighborDistances[size_t(neighborIndex)];
-
-            // Keep a compact, stable nearest-neighbor list for obstacle avoidance.
-            int32_t insertAt = avoidanceCount;
-            if (maxAvoidanceNeighbors == 0) {
-                insertAt = -1;
-            } else if (avoidanceCount < maxAvoidanceNeighbors) {
-                avoidanceCount++;
-            } else {
-                const double furthestDistance = store.avoidanceNeighborDistances[size_t(avoidanceStart + avoidanceCount - 1)];
-                if (distance >= furthestDistance) {
-                    insertAt = -1;
-                } else {
-                    insertAt = avoidanceCount - 1;
-                }
-            }
-
-            if (insertAt >= 0) {
-                while (insertAt > 0 && distance < store.avoidanceNeighborDistances[size_t(avoidanceStart + insertAt - 1)]) {
-                    store.avoidanceNeighborSlots[size_t(avoidanceStart + insertAt)] =
-                        store.avoidanceNeighborSlots[size_t(avoidanceStart + insertAt - 1)];
-                    store.avoidanceNeighborDistances[size_t(avoidanceStart + insertAt)] =
-                        store.avoidanceNeighborDistances[size_t(avoidanceStart + insertAt - 1)];
-                    insertAt--;
-                }
-                store.avoidanceNeighborSlots[size_t(avoidanceStart + insertAt)] = neighborSlot;
-                store.avoidanceNeighborDistances[size_t(avoidanceStart + insertAt)] = distance;
-            }
-        }
-
-        store.avoidanceNeighborCounts[size_t(slot)] = avoidanceCount;
-        avoidanceNeighborCount += avoidanceCount;
+        const size_t s = size_t(store.walkingSlots[size_t(activeIndex)]);
+        if ((store.updateFlags[s] & CrowdUpdateFlags::OBSTACLE_AVOIDANCE) == 0) continue;
+        const double interval = store.avoidanceUpdateInterval[s];
+        if (interval <= 1) continue;
+        // one avoidance solve every `interval` updates, phased by the tick (which starts at the agent id)
+        const double tick = store.avoidanceUpdateTick[s]++;
+        store.planning[s] = tick - std::floor(tick / interval) * interval == 0 ? 1 : 0;
     }
-
-    store.avoidanceNeighborCount = avoidanceNeighborCount;
 }
 
-void Crowd::updateNeighbours(int32_t maxAvoidanceNeighbors, double deltaTime, CrowdUpdateProfile* profile) {
+void Crowd::updateNeighbours(int32_t maxNeighbors, double deltaTime, CrowdUpdateProfile* profile) {
     crowd::AgentStore& store = store_;
 
     // Uniform grid spatial partitioning. The CSR membership is reused while
-    // agents remain in their cells; distances and directed neighbor lists are
-    // still refreshed every frame for correct avoidance/collision response.
+    // agents remain in their cells; the nearest neighbours and collision pairs
+    // are refreshed every frame for correct avoidance/collision response.
     double maxQueryRange = 0;
     double maxRadius = 0;
     double maxFrameTravel = 0;
@@ -971,33 +962,44 @@ void Crowd::updateNeighbours(int32_t maxAvoidanceNeighbors, double deltaTime, Cr
         const size_t s = size_t(store.walkingSlots[size_t(activeIndex)]);
         maxQueryRange = js::max(maxQueryRange, store.collisionQueryRange[s]);
         maxRadius = js::max(maxRadius, store.radius[s]);
-        double possibleSpeed = js::max(store.maxSpeed[s], js::hypot(store.velocityX[s], store.velocityZ[s]));
+        double possibleSpeed = js::max(store.maxSpeed[s], length2D(store.velocityX[s], store.velocityZ[s]));
         if (store.targetState[s] == AgentTargetState::VELOCITY) {
-            possibleSpeed = js::max(possibleSpeed, js::hypot(store.targetPositionX[s], store.targetPositionZ[s]));
+            possibleSpeed = js::max(possibleSpeed, length2D(store.targetPositionX[s], store.targetPositionZ[s]));
         }
         maxFrameTravel = js::max(maxFrameTravel, possibleSpeed * safeDeltaTime);
     }
 
-    fillInt(store.neighborCounts, 0, store.count, 0);
-    if (store.walkingCount == 0) {
+    // Nearest-neighbour lists live at slot * maxNeighbors: an agent's list (and
+    // separation push) is only rebuilt when it plans, and kept in between.
+    if (store.neighborStride != maxNeighbors) {
+        store.neighborStride = maxNeighbors;
+        fillInt(store.neighborCounts, 0, store.count, 0);
+    }
+    for (int32_t slot = 0; slot < store.count; slot++) {
+        if (store.state[size_t(slot)] == AgentState::WALKING) continue;
+        store.neighborCounts[size_t(slot)] = 0;
+        store.separationCount[size_t(slot)] = 0;
+    }
+    const auto clearNeighbours = [&store]() {
+        fillInt(store.neighborCounts, 0, store.count, 0);
+        fillDouble(store.separationCount, 0, store.count, 0);
         store.neighborCount = 0;
-        store.avoidanceNeighborCount = 0;
         store.collisionPairCount = 0;
         store.gridBuilt = false;
         store.neighborRevision++;
+    };
+    if (store.walkingCount == 0) {
+        clearNeighbours();
         return;
     }
 
     // The public neighbour range may be smaller than an agent diameter. The
-    // broad phase still has to cover every physically overlapping pair.
-    const double cellSize = js::max(maxQueryRange, maxRadius * 2 + maxFrameTravel * 2);
+    // broad phase still has to cover every physically overlapping pair, which
+    // the 3x3 cells around an agent do. Half the range keeps the first 3x3
+    // block small in dense crowds, where it already holds the nearest neighbours.
+    const double cellSize = js::max(maxQueryRange * 0.5, maxRadius * 2 + maxFrameTravel * 2);
     if (cellSize < 0.01) {
-        store.neighborCount = 0;
-        fillInt(store.avoidanceNeighborCounts, 0, store.count, 0);
-        store.avoidanceNeighborCount = 0;
-        store.collisionPairCount = 0;
-        store.gridBuilt = false;
-        store.neighborRevision++;
+        clearNeighbours();
         return;
     }
 
@@ -1043,11 +1045,7 @@ void Crowd::updateNeighbours(int32_t maxAvoidanceNeighbors, double deltaTime, Cr
         if (!(gridWidthValue * gridHeightValue <= MAX_GRID_CELLS)) {
             // Degenerate grid: non-finite positions or a huge extent. There are
             // no neighbours or collision pairs this frame.
-            store.neighborCount = 0;
-            store.collisionPairCount = 0;
-            store.gridBuilt = false;
-            buildSpecializedNeighborBuffers(maxAvoidanceNeighbors);
-            store.neighborRevision++;
+            clearNeighbours();
             return;
         }
 
@@ -1089,84 +1087,225 @@ void Crowd::updateNeighbours(int32_t maxAvoidanceNeighbors, double deltaTime, Cr
     const int32_t gridHeight = store.gridHeight;
     const double minX = store.gridMinX;
     const double minZ = store.gridMinZ;
-    store.neighborCount = 0;
-    store.collisionPairCount = 0;
 
-    // Query neighbors into a reusable flat adjacency buffer.
+    // positions and radii in grid order, so the candidate loops read memory in sequence
+    for (int32_t gridIndex = 0; gridIndex < store.walkingCount; gridIndex++) {
+        const size_t o = size_t(store.gridSlots[size_t(gridIndex)]);
+        store.gridPositionX[size_t(gridIndex)] = store.positionX[o];
+        store.gridPositionY[size_t(gridIndex)] = store.positionY[o];
+        store.gridPositionZ[size_t(gridIndex)] = store.positionZ[o];
+        store.gridRadius[size_t(gridIndex)] = store.radius[o];
+    }
+    const int32_t* gridSlots = store.gridSlots.data();
+    const int32_t* gridOffsets = store.gridOffsets.data();
+    const double* gridX = store.gridPositionX.data();
+    const double* gridY = store.gridPositionY.data();
+    const double* gridZ = store.gridPositionZ.data();
+    const double* gridRadius = store.gridRadius.data();
+
+    crowd::ensureNeighborCapacity(store, int64_t(store.count) * maxNeighbors);
+    neighbourScratch_.resize(size_t(maxNeighbors));
+    // grid indices of the nearest neighbours of the current agent, sorted by distance
+    int32_t* nearest = neighbourScratch_.data();
+    double candidateCount = 0;
+
+    // Collision pairs: every pair of agents in the same or adjacent cells, visited
+    // once (cellSize covers the collision horizon). Collision candidates are
+    // independent of the configurable neighbour range. Include the maximum
+    // distance two agents can close during this frame so integration cannot
+    // create an untracked one-frame overlap.
+    int32_t pairCount = 0;
+    int32_t* pairA = store.collisionPairA.data();
+    int32_t* pairB = store.collisionPairB.data();
+    int64_t pairCapacity = int64_t(store.collisionPairA.size());
+    const double travel = maxFrameTravel * 2;
+    for (int32_t cellZ = 0; cellZ < gridHeight; cellZ++) {
+        for (int32_t cellX = 0; cellX < gridWidth; cellX++) {
+            const size_t cellKey = size_t(cellZ * gridWidth + cellX);
+            const int32_t cellStart = gridOffsets[cellKey];
+            const int32_t cellEnd = gridOffsets[cellKey + 1];
+            if (cellStart == cellEnd) continue;
+
+            // the cells after this one in the 3x3 block: the cell itself (later
+            // agents only), the next one in the row and the three in the next row
+            int32_t rangeStart[4];
+            int32_t rangeEnd[4];
+            int32_t rangeCount = 0;
+            int64_t candidates = cellEnd - cellStart;
+            for (int32_t forward = 0; forward < 4; forward++) {
+                const int32_t checkX = cellX + FORWARD_CELL_X[forward];
+                const int32_t checkZ = cellZ + FORWARD_CELL_Z[forward];
+                if (checkX < 0 || checkX >= gridWidth || checkZ >= gridHeight) continue;
+                const size_t forwardKey = size_t(checkZ * gridWidth + checkX);
+                if (gridOffsets[forwardKey] == gridOffsets[forwardKey + 1]) continue;
+                rangeStart[rangeCount] = gridOffsets[forwardKey];
+                rangeEnd[rangeCount] = gridOffsets[forwardKey + 1];
+                candidates += rangeEnd[rangeCount] - rangeStart[rangeCount];
+                rangeCount++;
+            }
+            if (pairCount + (cellEnd - cellStart) * candidates > pairCapacity) {
+                store.collisionPairCount = pairCount;
+                crowd::ensureCollisionPairCapacity(store, pairCount + (cellEnd - cellStart) * candidates);
+                pairA = store.collisionPairA.data();
+                pairB = store.collisionPairB.data();
+                pairCapacity = int64_t(store.collisionPairA.size());
+            }
+
+            for (int32_t gridIndex = cellStart; gridIndex < cellEnd; gridIndex++) {
+                const int32_t slot = gridSlots[gridIndex];
+                const double x = gridX[gridIndex];
+                const double y = gridY[gridIndex];
+                const double z = gridZ[gridIndex];
+                const double radius = gridRadius[gridIndex];
+                const auto testPairs = [&](int32_t start, int32_t end) {
+                    candidateCount += end - start;
+                    for (int32_t other = start; other < end; other++) {
+                        const double combinedRadius = radius + gridRadius[other];
+                        const double diffY = y - gridY[other];
+                        if (!(std::fabs(diffY) < combinedRadius)) continue;
+                        const double diffX = x - gridX[other];
+                        const double diffZ = z - gridZ[other];
+                        const double collisionHorizon = combinedRadius + travel;
+                        if (diffX * diffX + diffZ * diffZ < collisionHorizon * collisionHorizon) {
+                            pairA[pairCount] = slot;
+                            pairB[pairCount] = gridSlots[other];
+                            pairCount++;
+                        }
+                    }
+                };
+                testPairs(gridIndex + 1, cellEnd);
+                for (int32_t range = 0; range < rangeCount; range++) testPairs(rangeStart[range], rangeEnd[range]);
+            }
+        }
+    }
+
+    // Nearest neighbours of the planning agents, from the 3x3 cells around the
+    // agent (own cell first) and, while they can hold a nearer agent within
+    // range than the current furthest of the list, the rings around them.
+    const int32_t gridRings = gridWidth > gridHeight ? gridWidth : gridHeight;
     for (int32_t activeIndex = 0; activeIndex < store.walkingCount; activeIndex++) {
         const int32_t slot = store.walkingSlots[size_t(activeIndex)];
         const size_t s = size_t(slot);
+        // the agents that do not plan keep their last nearest list and separation push
+        if (store.planning[s] == 0) continue;
+
         const double queryRange = store.collisionQueryRange[s];
         const double queryRangeSqr = queryRange * queryRange;
-
         const double x = store.positionX[s];
         const double y = store.positionY[s];
         const double z = store.positionZ[s];
-        const double ix = std::floor((x - minX) / cellSize);
-        const double iz = std::floor((z - minZ) / cellSize);
-        const int32_t neighborStart = store.neighborCount;
+        const int32_t cellX = int32_t(std::floor((x - minX) / cellSize));
+        const int32_t cellZ = int32_t(std::floor((z - minZ) / cellSize));
 
-        // check 3x3 grid around agent (including own cell)
-        for (int dz = -1; dz <= 1; dz++) {
-            for (int dx = -1; dx <= 1; dx++) {
-                const double checkZ = iz + dz;
-                const double checkX = ix + dx;
+        const size_t neighborStart = s * size_t(maxNeighbors);
+        double* distances = store.neighborDistances.data() + neighborStart;
+        int32_t count = 0;
+        // a candidate joins the nearest list when it is nearer than this
+        double limit = maxNeighbors > 0 ? queryRangeSqr : -INF;
 
-                if (!(checkX >= 0 && checkX < gridWidth && checkZ >= 0 && checkZ < gridHeight)) continue;
+        const auto scanCell = [&](int32_t cellStart, int32_t cellEnd) {
+            candidateCount += cellEnd - cellStart;
+            for (int32_t cellIndex = cellStart; cellIndex < cellEnd; cellIndex++) {
+                const double diffX = x - gridX[cellIndex];
+                const double diffY = y - gridY[cellIndex];
+                const double diffZ = z - gridZ[cellIndex];
+                const double distSqr = diffX * diffX + diffY * diffY + diffZ * diffZ;
+                if (!(distSqr < limit) || gridSlots[cellIndex] == slot) continue;
 
-                const size_t cellKey = size_t(int32_t(checkZ) * gridWidth + int32_t(checkX));
-                const int32_t cellStart = store.gridOffsets[cellKey];
-                const int32_t cellEnd = store.gridOffsets[cellKey + 1];
+                // insert into the sorted nearest list, dropping the furthest when full
+                int32_t insertAt = count < maxNeighbors ? count++ : maxNeighbors - 1;
+                while (insertAt > 0 && distSqr < distances[insertAt - 1]) {
+                    distances[insertAt] = distances[insertAt - 1];
+                    nearest[insertAt] = nearest[insertAt - 1];
+                    insertAt--;
+                }
+                distances[insertAt] = distSqr;
+                nearest[insertAt] = cellIndex;
+                if (count == maxNeighbors) limit = distances[count - 1];
+            }
+        };
 
-                for (int32_t cellIndex = cellStart; cellIndex < cellEnd; cellIndex++) {
-                    const int32_t otherSlot = store.gridSlots[size_t(cellIndex)];
-                    if (otherSlot == slot) continue;
-                    const size_t o = size_t(otherSlot);
+        for (int32_t cell = 0; cell < 9; cell++) {
+            const int32_t checkX = cellX + BLOCK_CELL_X[cell];
+            const int32_t checkZ = cellZ + BLOCK_CELL_Z[cell];
+            if (checkX < 0 || checkX >= gridWidth || checkZ < 0 || checkZ >= gridHeight) continue;
+            const size_t cellKey = size_t(checkZ * gridWidth + checkX);
+            scanCell(gridOffsets[cellKey], gridOffsets[cellKey + 1]);
+        }
 
-                    if (profile) {
-                        profile->lastGridCandidateChecks++;
-                        profile->totalGridCandidateChecks++;
-                    }
+        const double ringLimit = queryRange / cellSize;
+        const int32_t maxRing = ringLimit > 1 ? int32_t(js::min(std::ceil(ringLimit), double(gridRings))) : 1;
+        for (int32_t ring = 2; ring <= maxRing; ring++) {
+            // every agent in this ring is at least (ring - 1) cells away
+            const double ringDistance = (ring - 1) * cellSize;
+            if (!(ringDistance * ringDistance < limit)) break;
 
-                    const double diffX = x - store.positionX[o];
-                    const double diffY = y - store.positionY[o];
-                    const double diffZ = z - store.positionZ[o];
-                    const double distSqr = diffX * diffX + diffY * diffY + diffZ * diffZ;
+            for (int32_t checkZ = cellZ - ring; checkZ <= cellZ + ring; checkZ++) {
+                if (checkZ < 0 || checkZ >= gridHeight) continue;
+                const bool edgeRow = checkZ == cellZ - ring || checkZ == cellZ + ring;
+                for (int32_t checkX = cellX - ring; checkX <= cellX + ring; checkX += edgeRow ? 1 : ring * 2) {
+                    if (checkX < 0 || checkX >= gridWidth) continue;
+                    const size_t cellKey = size_t(checkZ * gridWidth + checkX);
+                    const int32_t cellStart = gridOffsets[cellKey];
+                    const int32_t cellEnd = gridOffsets[cellKey + 1];
+                    if (cellStart == cellEnd) continue;
 
-                    // Collision candidates are independent of the configurable
-                    // neighbour range. Include the maximum distance two agents
-                    // can close during this frame so integration cannot create
-                    // an untracked one-frame overlap.
-                    if (slot < otherSlot) {
-                        const double combinedRadius = store.radius[s] + store.radius[o];
-                        const double planarDistSqr = diffX * diffX + diffZ * diffZ;
-                        const double collisionHorizon = combinedRadius + maxFrameTravel * 2;
-                        if (std::fabs(diffY) < combinedRadius && planarDistSqr < collisionHorizon * collisionHorizon) {
-                            crowd::ensureCollisionPairCapacity(store, int64_t(store.collisionPairCount) + 1);
-                            store.collisionPairA[size_t(store.collisionPairCount)] = slot;
-                            store.collisionPairB[size_t(store.collisionPairCount)] = otherSlot;
-                            store.collisionPairCount++;
-                        }
-                    }
-
-                    if (distSqr < queryRangeSqr) {
-                        if (profile) {
-                            profile->lastGridAcceptedNeighbors++;
-                            profile->totalGridAcceptedNeighbors++;
-                        }
-                        crowd::ensureNeighborCapacity(store, int64_t(store.neighborCount) + 1);
-                        store.neighborSlots[size_t(store.neighborCount)] = otherSlot;
-                        store.neighborDistances[size_t(store.neighborCount)] = distSqr;
-                        store.neighborCount++;
-                    }
+                    // skip cells with no point nearer than the limit
+                    const double cellMinX = minX + checkX * cellSize;
+                    const double cellMinZ = minZ + checkZ * cellSize;
+                    const double gapX = js::max(0, js::max(cellMinX - x, x - (cellMinX + cellSize)));
+                    const double gapZ = js::max(0, js::max(cellMinZ - z, z - (cellMinZ + cellSize)));
+                    if (!(gapX * gapX + gapZ * gapZ < limit)) continue;
+                    scanCell(cellStart, cellEnd);
                 }
             }
         }
 
-        store.neighborStarts[s] = neighborStart;
-        store.neighborCounts[s] = store.neighborCount - neighborStart;
+        // nearest list as slots, and the separation push from it (applied by steering)
+        int32_t* slots = store.neighborSlots.data() + neighborStart;
+        for (int32_t i = 0; i < count; i++) slots[i] = gridSlots[nearest[i]];
+
+        double separationX = 0;
+        double separationZ = 0;
+        double separationCount = 0;
+        if ((store.updateFlags[s] & CrowdUpdateFlags::SEPARATION) != 0) {
+            const double invSeparationDist = 1.0 / queryRange;
+            const double separationWeight = store.separationWeight[s];
+            for (int32_t i = 0; i < count; i++) {
+                const double diffX = x - gridX[nearest[i]];
+                const double diffZ = z - gridZ[nearest[i]];
+                const double distSqr = diffX * diffX + diffZ * diffZ;
+                if (distSqr < 0.00001 || distSqr > queryRangeSqr) continue;
+
+                const double dist = std::sqrt(distSqr);
+                const double weight = separationWeight * (1.0 - dist * invSeparationDist * (dist * invSeparationDist));
+                const double scale = weight / dist;
+                separationX += diffX * scale;
+                separationZ += diffZ * scale;
+                separationCount += 1.0;
+            }
+        }
+        store.separationX[s] = separationX;
+        store.separationZ[s] = separationZ;
+        store.separationCount[s] = separationCount;
+
+        store.neighborStarts[s] = int32_t(neighborStart);
+        store.neighborCounts[s] = count;
     }
-    buildSpecializedNeighborBuffers(maxAvoidanceNeighbors);
+
+    int32_t neighborCount = 0;
+    for (int32_t activeIndex = 0; activeIndex < store.walkingCount; activeIndex++) {
+        neighborCount += store.neighborCounts[size_t(store.walkingSlots[size_t(activeIndex)])];
+    }
+
+    store.collisionPairCount = pairCount;
+    store.neighborCount = neighborCount;
+    if (profile) {
+        profile->lastGridCandidateChecks += candidateCount;
+        profile->totalGridCandidateChecks += candidateCount;
+        profile->lastGridAcceptedNeighbors += neighborCount;
+        profile->totalGridAcceptedNeighbors += neighborCount;
+    }
     store.neighborRevision++;
 }
 
@@ -1178,7 +1317,9 @@ void Crowd::updateLocalBoundaries(const NavMesh& navMesh) {
         const size_t s = size_t(slot);
         crowd::AgentData& agent = agents_[s];
         if (store_.state[s] != AgentState::WALKING) continue;
-        if (agent.corridor.path.empty()) {
+        // the boundary segments are only read by the avoidance solve of a planning agent
+        if (store_.planning[s] == 0) continue;
+        if (corridors_[s].path.empty()) {
             continue;
         }
 
@@ -1191,7 +1332,7 @@ void Crowd::updateLocalBoundaries(const NavMesh& navMesh) {
                                   agent.boundary.queryFilterId != int64_t(agent.queryFilter.id) || agent.boundary.polys.empty();
 
         if (needsRefresh) {
-            local_boundary::updateLocalBoundary(agent.boundary, agent.corridor.path[0], position, store_.collisionQueryRange[s],
+            local_boundary::updateLocalBoundary(agent.boundary, corridors_[s].path[0], position, store_.collisionQueryRange[s],
                                                 navMesh, agent.queryFilter, boundaryScratch_);
         }
     }
@@ -1216,12 +1357,18 @@ void Crowd::updateCorners(const NavMesh& navMesh, double deltaTime) {
             continue;
         }
 
+        // corners are only read by the steering of a planning agent
+        if (store.planning[s] == 0) {
+            if ((store.updateFlags[s] & CrowdUpdateFlags::OPTIMIZE_VIS) != 0) store.visibilityOptimizationTime[s] += deltaTime;
+            continue;
+        }
+
         const double cornerDeltaX = store.positionX[s] - store.cornerPositionX[s];
         const double cornerDeltaZ = store.positionZ[s] - store.cornerPositionZ[s];
         const double cornerRecomputeDistance = js::max(CORNER_RECOMPUTE_MIN_DISTANCE, store.radius[s] * 0.5);
         const bool cornerPositionDirty =
             cornerDeltaX * cornerDeltaX + cornerDeltaZ * cornerDeltaZ >= cornerRecomputeDistance * cornerRecomputeDistance;
-        const bool corridorDirty = store.cornerCorridorRevision[s] != agent.corridor.revision;
+        const bool corridorDirty = store.cornerCorridorRevision[s] != corridors_[s].revision;
         bool nearIntermediateCorner = false;
         if (!agent.corners.empty() && (agent.corners[0].flags & StraightPathPointFlags::END) == 0) {
             const Vec3& firstCorner = agent.corners[0].position;
@@ -1232,14 +1379,15 @@ void Crowd::updateCorners(const NavMesh& navMesh, double deltaTime) {
         }
 
         if (agent.corners.empty() || cornerPositionDirty || corridorDirty || nearIntermediateCorner) {
-            if (!path_corridor::findCorners(agent.corridor, navMesh, 3, agent.corners, corridorScratch_)) {
+            if (!path_corridor::findCorners(corridors_[s], navMesh, 3, agent.corners, corridorScratch_, agent.cornerOffset,
+                                            agent.queryFilter)) {
                 store.cornerCorridorRevision[s] = -1;
                 continue;
             }
 
             store.cornerPositionX[s] = store.positionX[s];
             store.cornerPositionZ[s] = store.positionZ[s];
-            store.cornerCorridorRevision[s] = agent.corridor.revision;
+            store.cornerCorridorRevision[s] = corridors_[s].revision;
         }
 
         // check to see if the corner after the next corner is directly visible, and short cut to there
@@ -1249,7 +1397,7 @@ void Crowd::updateCorners(const NavMesh& navMesh, double deltaTime) {
                 store.visibilityOptimizationTime[s] -= VISIBILITY_OPTIMIZATION_INTERVAL;
                 const size_t targetIndex = agent.corners.size() > 1 ? 1 : 0;
                 const Vec3 target = agent.corners[targetIndex].position;
-                path_corridor::optimizePathVisibility(agent.corridor, target, agent.pathOptimizationRange, navMesh,
+                path_corridor::optimizePathVisibility(corridors_[s], target, agent.pathOptimizationRange, navMesh,
                                                       agent.queryFilter, corridorScratch_);
             }
         }
@@ -1300,30 +1448,39 @@ void Crowd::updateSteering() {
             continue;
         }
 
-        crowd::AgentData& agent = agents_[s];
-        if (agent.targetReached) {
+        if (store.targetReached[s] != 0) {
             stopAgentMotion(slot);
             continue;
         }
 
-        const std::vector<StraightPathPoint>& corners = agent.corners;
         const double positionX = store.positionX[s];
         const double positionZ = store.positionZ[s];
-        const std::vector<NodeRef>& corridorPath = agent.corridor.path;
-        const bool isFinalGoal = store.targetState[s] == AgentTargetState::VALID && !agent.targetPathIsPartial &&
-                                 agent.targetRef != crowd::NULL_NODE_REF && !corridorPath.empty() &&
-                                 corridorPath.back() == agent.targetRef;
+        const bool planning = store.planning[s] != 0;
+        if (planning) {
+            // whether the corridor ends at the target; between plans the last value is used
+            const std::vector<NodeRef>& corridorPath = corridors_[s].path;
+            const NodeRef targetRef = store.targetRef[s];
+            store.finalGoal[s] = store.targetPathIsPartial[s] == 0 && targetRef != crowd::NULL_NODE_REF &&
+                                         !corridorPath.empty() && corridorPath.back() == targetRef
+                                     ? 1
+                                     : 0;
+        }
+        const bool isFinalGoal = store.targetState[s] == AgentTargetState::VALID && store.finalGoal[s] != 0;
         double finalGoalDistance = INF;
 
         if (isFinalGoal) {
-            finalGoalDistance = js::hypot(store.targetPositionX[s] - positionX, store.targetPositionZ[s] - positionZ);
+            finalGoalDistance = length2D(store.targetPositionX[s] - positionX, store.targetPositionZ[s] - positionZ);
             const double arrivalRadius = js::max(0.01, store.radius[s]);
             if (finalGoalDistance <= arrivalRadius) {
-                agent.targetReached = true;
+                store.targetReached[s] = 1;
                 stopAgentMotion(slot);
                 continue;
             }
         }
+
+        // the desired velocity is only read by the avoidance solve of a planning agent
+        if (!planning) continue;
+        const std::vector<StraightPathPoint>& corners = agents_[s].corners;
 
         double desiredX = 0;
         double desiredZ = 0;
@@ -1371,7 +1528,7 @@ void Crowd::updateSteering() {
             const double brakingDistance = js::max(0, finalGoalDistance - arrivalRadius);
             const double brakingSpeed = std::sqrt(2 * js::max(0, store.maxAcceleration[s]) * brakingDistance);
             allowedSpeed = js::min(allowedSpeed, brakingSpeed);
-            const double speed = js::hypot(desiredX, desiredZ);
+            const double speed = length2D(desiredX, desiredZ);
             if (speed > allowedSpeed && speed > 0) {
                 const double scale = allowedSpeed / speed;
                 desiredX *= scale;
@@ -1381,38 +1538,12 @@ void Crowd::updateSteering() {
 
         store.desiredSpeed[s] = allowedSpeed;
 
-        // separation
+        // separation, summed over the neighbours by updateNeighbours
         if ((store.updateFlags[s] & CrowdUpdateFlags::SEPARATION) != 0) {
-            const double separationDist = store.collisionQueryRange[s];
-            const double invSeparationDist = 1.0 / separationDist;
-            const double separationWeight = store.separationWeight[s];
-
-            double w = 0;
-            double displacementX = 0;
-            double displacementZ = 0;
-            const int32_t neighborStart = store.neighborStarts[s];
-            const int32_t neighborEnd = neighborStart + store.neighborCounts[s];
-
-            for (int32_t neighborIndex = neighborStart; neighborIndex < neighborEnd; neighborIndex++) {
-                const size_t neighborSlot = size_t(store.neighborSlots[size_t(neighborIndex)]);
-                const double diffX = positionX - store.positionX[neighborSlot];
-                const double diffZ = positionZ - store.positionZ[neighborSlot];
-                const double distSqr = diffX * diffX + diffZ * diffZ;
-                if (distSqr < 0.00001) continue;
-                if (distSqr > separationDist * separationDist) continue;
-
-                const double dist = std::sqrt(distSqr);
-                const double weight = separationWeight * (1.0 - dist * invSeparationDist * (dist * invSeparationDist));
-
-                const double scale = weight / dist;
-                displacementX += diffX * scale;
-                displacementZ += diffZ * scale;
-                w += 1.0;
-            }
-
+            const double w = store.separationCount[s];
             if (w > 0.0001) {
-                desiredX += displacementX / w;
-                desiredZ += displacementZ / w;
+                desiredX += store.separationX[s] / w;
+                desiredZ += store.separationZ[s] / w;
 
                 // clamp desired velocity to desired speed
                 const double speedSqr = desiredX * desiredX + desiredZ * desiredZ;
@@ -1450,21 +1581,16 @@ void Crowd::updateVelocityPlanning(int32_t maxAvoidanceNeighbors, double maxAvoi
         const int32_t slot = store.avoidanceSlots[size_t(activeIndex)];
         const size_t s = size_t(slot);
         if (store.state[s] != AgentState::WALKING) continue;
-        crowd::AgentData& agent = agents_[s];
-        if (agent.targetReached) {
+        if (store.targetReached[s] != 0) {
             stopAgentMotion(slot);
             continue;
         }
+        // reuse the last safe velocity between solves (see selectPlanningAgents)
+        if (store.planning[s] == 0) continue;
         if (remainingSamples <= 0) continue;
+        crowd::AgentData& agent = agents_[s];
 
-        const double avoidanceInterval = agent.obstacleAvoidanceUpdateInterval;
-        const double avoidanceTick = agent.obstacleAvoidanceUpdateTick++;
-        if (avoidanceInterval > 1 && std::fmod(avoidanceTick, avoidanceInterval) != 0) {
-            // Reuse the last safe velocity between configured solves.
-            continue;
-        }
-
-        obstacle_avoidance::ObstacleAvoidanceQuery& query = agent.obstacleAvoidanceQuery;
+        obstacle_avoidance::ObstacleAvoidanceQuery& query = avoidanceQuery_;
         if (query.maxCircles != maxAvoidanceNeighbors) {
             obstacle_avoidance::setObstacleAvoidanceCircleCapacity(query, maxAvoidanceNeighbors);
         }
@@ -1472,10 +1598,10 @@ void Crowd::updateVelocityPlanning(int32_t maxAvoidanceNeighbors, double maxAvoi
         obstacle_avoidance::resetObstacleAvoidanceQuery(query);
 
         // add neighboring agents as circular obstacles
-        const int32_t neighborStart = store.avoidanceNeighborStarts[s];
-        const int32_t neighborEnd = neighborStart + store.avoidanceNeighborCounts[s];
+        const int32_t neighborStart = store.neighborStarts[s];
+        const int32_t neighborEnd = neighborStart + store.neighborCounts[s];
         for (int32_t neighborIndex = neighborStart; neighborIndex < neighborEnd; neighborIndex++) {
-            const size_t neighborSlot = size_t(store.avoidanceNeighborSlots[size_t(neighborIndex)]);
+            const size_t neighborSlot = size_t(store.neighborSlots[size_t(neighborIndex)]);
             obstacle_avoidance::addCircleObstacleValues(
                 query, store.positionX[neighborSlot], store.positionY[neighborSlot], store.positionZ[neighborSlot],
                 store.radius[neighborSlot], store.velocityX[neighborSlot], store.velocityZ[neighborSlot],
@@ -1561,7 +1687,7 @@ void Crowd::integrate(double deltaTime) {
     }
 }
 
-void Crowd::handleCollisions(double deltaTime) {
+void Crowd::handleCollisions(double deltaTime, int iterations) {
     crowd::AgentStore& store = store_;
 
     fillDouble(store.displacementX, 0, store.count, 0);
@@ -1571,7 +1697,7 @@ void Crowd::handleCollisions(double deltaTime) {
     // Solve pairs in place (Gauss-Seidel). Averaging every pair correction
     // leaves visible penetration in dense groups because each correction is
     // divided by the number of neighbours.
-    for (int iter = 0; iter < MAX_COLLISION_ITERATIONS; iter++) {
+    for (int iter = 0; iter < iterations; iter++) {
         double maxPenetration = 0;
         const bool reverse = (iter & 1) != 0;
 
@@ -1637,7 +1763,7 @@ void Crowd::handleCollisions(double deltaTime) {
 
             double velocityX = store.velocityX[s] + displacementX * inverseDeltaTime;
             double velocityZ = store.velocityZ[s] + displacementZ * inverseDeltaTime;
-            const double speed = js::hypot(velocityX, velocityZ);
+            const double speed = length2D(velocityX, velocityZ);
             const double maxSpeed = store.maxSpeed[s];
             if (speed > maxSpeed && speed > 0) {
                 const double scale = maxSpeed / speed;
@@ -1667,7 +1793,7 @@ void Crowd::updateCorridors(const NavMesh& navMesh) {
         const bool doesNotUsePath =
             store.targetState[s] == AgentTargetState::NONE || store.targetState[s] == AgentTargetState::VELOCITY;
 
-        path_corridor::PathCorridor& corridor = agent.corridor;
+        path_corridor::PathCorridor& corridor = corridors_[s];
         const double moveX = store.positionX[s] - corridor.position[0];
         const double moveY = store.positionY[s] - corridor.position[1];
         const double moveZ = store.positionZ[s] - corridor.position[2];
@@ -1702,15 +1828,18 @@ void Crowd::offMeshConnectionUpdate() {
 }
 
 void Crowd::update(const NavMesh& navMesh, double deltaTime) {
-    const int32_t maxAvoidanceNeighbors = avoidanceNeighborLimit(maxObstacleAvoidanceNeighbors);
+    const int32_t maxNeighbors = avoidanceNeighborLimit(maxObstacleAvoidanceNeighbors);
     const double maxAvoidanceSamples = normalizeMaxAvoidanceSamples(maxAvoidanceSamplesPerUpdate);
+    const int collisionIterations = collisionIterationLimit(maxCollisionIterations);
     const bool profiling = profile.enabled;
     if (profiling) profile.frameCount++;
     double stageStart = 0;
 
-    // sync stage: decide whether the active slots need a rebuild
+    // sync stage: decide whether the active slots need a rebuild, and which
+    // agents plan this update (the others keep their last plan)
     if (profiling) stageStart = now();
     syncActiveSlots();
+    selectPlanningAgents();
     if (profiling) recordProfileStage(profile, CrowdUpdateStage::SYNC, stageStart);
 
     // check whether agent paths are still valid
@@ -1740,7 +1869,7 @@ void Crowd::update(const NavMesh& navMesh, double deltaTime) {
 
     // update neighbour agents for each agent
     if (profiling) stageStart = now();
-    updateNeighbours(maxAvoidanceNeighbors, deltaTime, profiling ? &profile : nullptr);
+    updateNeighbours(maxNeighbors, deltaTime, profiling ? &profile : nullptr);
     if (profiling) recordProfileStage(profile, CrowdUpdateStage::NEIGHBOURS, stageStart);
 
     // update local boundary for each agent
@@ -1770,7 +1899,7 @@ void Crowd::update(const NavMesh& navMesh, double deltaTime) {
         profile.lastAvoidanceCircles = 0;
         profile.lastAvoidanceSegments = 0;
     }
-    updateVelocityPlanning(maxAvoidanceNeighbors, maxAvoidanceSamples, profiling ? &profile : nullptr);
+    updateVelocityPlanning(maxNeighbors, maxAvoidanceSamples, profiling ? &profile : nullptr);
     if (profiling) recordProfileStage(profile, CrowdUpdateStage::VELOCITY_PLANNING, stageStart);
 
     // integrate
@@ -1780,7 +1909,7 @@ void Crowd::update(const NavMesh& navMesh, double deltaTime) {
 
     // handle agent x agent collisions
     if (profiling) stageStart = now();
-    handleCollisions(deltaTime);
+    handleCollisions(deltaTime, collisionIterations);
     if (profiling) recordProfileStage(profile, CrowdUpdateStage::COLLISIONS, stageStart);
 
     // update corridors

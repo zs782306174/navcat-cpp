@@ -690,7 +690,9 @@ MoveAlongSurfaceResult& moveAlongSurface(const NavMesh& navMesh, NodeRef startNo
         if (geometry::pointInPoly(endPosition, s_moveAlongSurfaceVertices.data(), vertexCount)) {
             result.visited.push_back(startNodeRef);
             result.position = endPosition;
-            projectMoveAlongSurfaceResult(result, navMesh);
+            // projectMoveAlongSurfaceResult, without testing the polygon again
+            result.position[1] =
+                getPolyHeightInside(*startTileAndPoly.tile, *startTileAndPoly.poly, startTileAndPoly.polyIndex, endPosition);
             return result;
         }
     }

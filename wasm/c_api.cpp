@@ -55,12 +55,13 @@ void captureBuildLog(const BuildContext& ctx) {
 }
 
 /**
- * Agent params layout (19 doubles):
+ * Agent params layout (20 doubles):
  *  0 radius, 1 height, 2 maxAcceleration, 3 maxSpeed, 4 collisionQueryRange,
  *  5 pathOptimizationRange (NaN = default), 6 separationWeight, 7 updateFlags,
  *  8 obstacleAvoidanceUpdateInterval (NaN = default),
  *  9..18 obstacle avoidance: velBias, weightDesVel, weightCurVel, weightSide,
- *        weightToi, horizTime, gridSize, adaptiveDivs, adaptiveRings, adaptiveDepth
+ *        weightToi, horizTime, gridSize, adaptiveDivs, adaptiveRings, adaptiveDepth,
+ *  19 cornerOffset (NaN = 0)
  */
 AgentParams readAgentParams(const double* p, const QueryFilter* filter) {
     AgentParams params;
@@ -83,6 +84,7 @@ AgentParams readAgentParams(const double* p, const QueryFilter* filter) {
     params.obstacleAvoidance.adaptiveDivs = p[16];
     params.obstacleAvoidance.adaptiveRings = p[17];
     params.obstacleAvoidance.adaptiveDepth = p[18];
+    params.cornerOffset = p[19];
     params.queryFilter = filterOrDefault(filter);
     return params;
 }
@@ -381,9 +383,10 @@ EMSCRIPTEN_KEEPALIVE Crowd* navcat_crowd_create(double maxAgentRadius) { return 
 EMSCRIPTEN_KEEPALIVE void navcat_crowd_destroy(Crowd* crowd) { delete crowd; }
 
 /**
- * config (8 doubles): maxIterationsPerUpdate, maxIterationsPerAgent,
+ * config (9 doubles): maxIterationsPerUpdate, maxIterationsPerAgent,
  * quickSearchIterations, maxObstacleAvoidanceNeighbors,
- * maxAvoidanceSamplesPerUpdate, agentPlacementHalfExtents xyz
+ * maxAvoidanceSamplesPerUpdate, agentPlacementHalfExtents xyz,
+ * maxCollisionIterations
  */
 EMSCRIPTEN_KEEPALIVE void navcat_crowd_get_config(const Crowd* crowd, double* out) {
     out[0] = crowd->maxIterationsPerUpdate;
@@ -392,6 +395,7 @@ EMSCRIPTEN_KEEPALIVE void navcat_crowd_get_config(const Crowd* crowd, double* ou
     out[3] = crowd->maxObstacleAvoidanceNeighbors;
     out[4] = crowd->maxAvoidanceSamplesPerUpdate;
     writeVec3(out + 5, crowd->agentPlacementHalfExtents);
+    out[8] = crowd->maxCollisionIterations;
 }
 
 EMSCRIPTEN_KEEPALIVE void navcat_crowd_set_config(Crowd* crowd, const double* config) {
@@ -401,6 +405,7 @@ EMSCRIPTEN_KEEPALIVE void navcat_crowd_set_config(Crowd* crowd, const double* co
     crowd->maxObstacleAvoidanceNeighbors = config[3];
     crowd->maxAvoidanceSamplesPerUpdate = config[4];
     crowd->agentPlacementHalfExtents = vec3At(config + 5);
+    crowd->maxCollisionIterations = config[8];
 }
 
 EMSCRIPTEN_KEEPALIVE int navcat_crowd_agent_count(const Crowd* crowd) { return crowd->agentCount(); }

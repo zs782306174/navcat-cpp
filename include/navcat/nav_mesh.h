@@ -311,6 +311,9 @@ struct GetPolyHeightResult {
 GetPolyHeightResult& getPolyHeight(GetPolyHeightResult& result, const NavMeshTile& tile, const NavMeshPoly& poly, int polyIndex,
                                    const Vec3& pos);
 
+/** getPolyHeight's height for a position already known to be inside the polygon (on xz) */
+double getPolyHeightInside(const NavMeshTile& tile, const NavMeshPoly& poly, int polyIndex, const Vec3& pos);
+
 /** returns the squared distance, writes the closest point */
 double getClosestPointOnDetailEdges(Vec3& outClosestPoint, const NavMeshTile& tile, const NavMeshPoly& poly, int polyIndex,
                                     const Vec3& pos, bool onlyBoundary);

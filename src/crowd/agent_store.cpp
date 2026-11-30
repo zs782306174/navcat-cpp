@@ -47,15 +47,29 @@ void resizeAgentArrays(AgentStore& store, int32_t capacity) {
     store.pathValidationValid.resize(n, 0);
     store.pathValidationFilters.resize(n, -1);
     store.visibilityOptimizationTime.resize(n, 0.0);
+    store.targetRef.resize(n, NULL_NODE_REF);
+    store.targetReached.resize(n, 0);
+    store.targetPathIsPartial.resize(n, 0);
+    store.targetPathfindingTime.resize(n, 0.0);
+    store.topologyOptTime.resize(n, 0.0);
+    store.avoidanceUpdateInterval.resize(n, 1.0);
+    store.avoidanceUpdateTick.resize(n, 0.0);
+    store.finalGoal.resize(n, 0);
+    store.planning.resize(n, 1);
     store.walkingSlots.resize(n, 0);
     store.avoidanceSlots.resize(n, 0);
     store.collisionSlots.resize(n, 0);
     store.neighborStarts.resize(n, 0);
     store.neighborCounts.resize(n, 0);
-    store.avoidanceNeighborStarts.resize(n, 0);
-    store.avoidanceNeighborCounts.resize(n, 0);
+    store.separationX.resize(n, 0.0);
+    store.separationZ.resize(n, 0.0);
+    store.separationCount.resize(n, 0.0);
     store.pathfindingSlots.resize(n, 0);
     store.gridSlots.resize(n, 0);
+    store.gridPositionX.resize(n, 0.0);
+    store.gridPositionY.resize(n, 0.0);
+    store.gridPositionZ.resize(n, 0.0);
+    store.gridRadius.resize(n, 0.0);
     store.gridCellBySlot.resize(n, 0);
     store.capacity = capacity;
 }
@@ -78,8 +92,6 @@ void createAgentSoA(AgentStore& store, int32_t capacity) {
     resizeAgentArrays(store, capacity);
     store.neighborSlots.assign(size_t(INITIAL_NEIGHBOR_CAPACITY), 0);
     store.neighborDistances.assign(size_t(INITIAL_NEIGHBOR_CAPACITY), 0.0);
-    store.avoidanceNeighborSlots.assign(size_t(INITIAL_NEIGHBOR_CAPACITY), 0);
-    store.avoidanceNeighborDistances.assign(size_t(INITIAL_NEIGHBOR_CAPACITY), 0.0);
     store.collisionPairA.assign(size_t(INITIAL_NEIGHBOR_CAPACITY), 0);
     store.collisionPairB.assign(size_t(INITIAL_NEIGHBOR_CAPACITY), 0);
     store.activeSlotsDirty = true;
@@ -100,14 +112,6 @@ void ensureNeighborCapacity(AgentStore& store, int64_t required) {
     const size_t capacity = grownCapacity(store.neighborSlots.size(), required);
     store.neighborSlots.resize(capacity, 0);
     store.neighborDistances.resize(capacity, 0.0);
-}
-
-void ensureAvoidanceNeighborCapacity(AgentStore& store, int64_t required) {
-    if (required <= int64_t(store.avoidanceNeighborSlots.size())) return;
-
-    const size_t capacity = grownCapacity(store.avoidanceNeighborSlots.size(), required);
-    store.avoidanceNeighborSlots.resize(capacity, 0);
-    store.avoidanceNeighborDistances.resize(capacity, 0.0);
 }
 
 void ensureCollisionPairCapacity(AgentStore& store, int64_t required) {
@@ -194,6 +198,19 @@ int32_t registerAgent(AgentStore& store, int32_t id, const Vec3& position, const
     store.pathValidationValid[s] = 0;
     store.pathValidationFilters[s] = -1;
     store.visibilityOptimizationTime[s] = double(id % 6) / 60;
+    store.targetRef[s] = NULL_NODE_REF;
+    store.targetReached[s] = 0;
+    store.targetPathIsPartial[s] = 0;
+    store.targetPathfindingTime[s] = 0;
+    store.topologyOptTime[s] = 0;
+    store.avoidanceUpdateInterval[s] = 1;
+    // agents start at different points of the solve interval, so with an interval
+    // of N each frame solves 1/N of the agents instead of all of them every Nth frame
+    store.avoidanceUpdateTick[s] = id;
+    store.finalGoal[s] = 0;
+    store.planning[s] = 1;
+    // the slot may have been freed by an unregister, which keeps its neighbour count
+    store.neighborCounts[s] = 0;
     store.activeSlotsDirty = true;
     store.gridBuilt = false;
     store.neighborRevision++;
@@ -239,6 +256,14 @@ void copySlot(AgentStore& store, int32_t to, int32_t from) {
     store.pathValidationValid[t] = store.pathValidationValid[f];
     store.pathValidationFilters[t] = store.pathValidationFilters[f];
     store.visibilityOptimizationTime[t] = store.visibilityOptimizationTime[f];
+    store.targetRef[t] = store.targetRef[f];
+    store.targetReached[t] = store.targetReached[f];
+    store.targetPathIsPartial[t] = store.targetPathIsPartial[f];
+    store.targetPathfindingTime[t] = store.targetPathfindingTime[f];
+    store.topologyOptTime[t] = store.topologyOptTime[f];
+    store.avoidanceUpdateInterval[t] = store.avoidanceUpdateInterval[f];
+    store.avoidanceUpdateTick[t] = store.avoidanceUpdateTick[f];
+    store.finalGoal[t] = store.finalGoal[f];
 }
 
 bool unregisterAgent(AgentStore& store, std::vector<AgentData>& agents, int32_t id) {
@@ -262,8 +287,6 @@ bool unregisterAgent(AgentStore& store, std::vector<AgentData>& agents, int32_t 
     // (only slots [0, lastSlot) are cleared; the freed slot keeps its stale CSR range)
     fill(store.neighborCounts, 0, lastSlot, 0);
     store.neighborCount = 0;
-    fill(store.avoidanceNeighborCounts, 0, lastSlot, 0);
-    store.avoidanceNeighborCount = 0;
     store.collisionPairCount = 0;
     store.activeSlotsDirty = true;
     store.gridBuilt = false;

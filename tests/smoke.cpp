@@ -89,13 +89,15 @@ int countPolys(const NavMesh& navMesh) {
     return count;
 }
 
-/** finds a path with the sliced search and checks the straight path reaches the end */
-void checkPath(const NavMesh& navMesh, const Vec3& start, const Vec3& end) {
+/** finds a node path with the sliced search; start and end are snapped to the navmesh */
+std::vector<NodeRef> findNodePath(const NavMesh& navMesh, Vec3& start, Vec3& end) {
     const Vec3 halfExtents{1, 1, 1};
     FindNearestPolyResult startPoly, endPoly;
     findNearestPoly(startPoly, navMesh, start, halfExtents, defaultQueryFilter());
     findNearestPoly(endPoly, navMesh, end, halfExtents, defaultQueryFilter());
     CHECK(startPoly.success && endPoly.success);
+    start = startPoly.position;
+    end = endPoly.position;
 
     SlicedNodePathQuery query;
     initSlicedFindNodePath(navMesh, query, startPoly.nodeRef, endPoly.nodeRef, startPoly.position, endPoly.position,
@@ -106,12 +108,54 @@ void checkPath(const NavMesh& navMesh, const Vec3& start, const Vec3& end) {
     SlicedFindNodePathResult nodePath;
     finalizeSlicedFindNodePath(navMesh, query, nodePath);
     CHECK(!nodePath.path.empty() && nodePath.path.back() == endPoly.nodeRef);
+    return nodePath.path;
+}
+
+/** finds a path with the sliced search and checks the straight path reaches the end */
+void checkPath(const NavMesh& navMesh, Vec3 start, Vec3 end) {
+    const std::vector<NodeRef> nodePath = findNodePath(navMesh, start, end);
 
     FindStraightPathResult straightPath;
-    findStraightPath(navMesh, startPoly.position, endPoly.position, nodePath.path.data(), int(nodePath.path.size()), -1, 0,
-                     straightPath);
+    findStraightPath(navMesh, start, end, nodePath.data(), int(nodePath.size()), -1, 0, straightPath);
     CHECK(straightPath.success && straightPath.path.size() >= 3); // has to go around the wall
-    CHECK(vec3::distance(straightPath.path.back().position, endPoly.position) < 1e-9);
+    CHECK(vec3::distance(straightPath.path.back().position, end) < 1e-9);
+}
+
+/** distance on xz from p to the line through a and b */
+double distanceToLine(const Vec3& p, const Vec3& a, const Vec3& b) {
+    const double dx = b[0] - a[0];
+    const double dz = b[2] - a[2];
+    return std::fabs(dx * (p[2] - a[2]) - dz * (p[0] - a[0])) / std::hypot(dx, dz);
+}
+
+/** the path from x = -15 to x = 15 turns around the wall end at z = 14 (14.4 after erosion), the map edge is at 19.6 */
+void testCornerOffset(const NavMesh& navMesh) {
+    Vec3 start{-15, 0, 0};
+    Vec3 end{15, 0, 0};
+    const std::vector<NodeRef> nodePath = findNodePath(navMesh, start, end);
+    path_corridor::PathCorridor corridor;
+    path_corridor::reset(corridor, nodePath[0], start);
+    path_corridor::setPath(corridor, end, nodePath);
+    path_corridor::Scratch scratch;
+
+    std::vector<StraightPathPoint> plain;
+    CHECK(path_corridor::findCorners(corridor, navMesh, 3, plain, scratch));
+    CHECK(plain.size() == 2 && std::fabs(plain[0].position[2] - 14.4) < 0.3 && std::fabs(plain[1].position[2] - 14.4) < 0.3);
+
+    // both legs pass 2 m from the wall corner, on the gap side
+    std::vector<StraightPathPoint> offset;
+    CHECK(path_corridor::findCorners(corridor, navMesh, 3, offset, scratch, 2));
+    CHECK(offset.size() == 2);
+    CHECK(std::fabs(distanceToLine(offset[0].position, start, plain[0].position) - 2) < 1e-6);
+    CHECK(std::fabs(distanceToLine(offset[0].position, plain[0].position, plain[1].position) - 2) < 1e-6);
+    CHECK(offset[0].position[2] > plain[0].position[2] + 1 && offset[1].position[2] > plain[1].position[2] + 1);
+
+    // wider than the gap: the corners sit on the gap's centreline
+    std::vector<StraightPathPoint> wide;
+    CHECK(path_corridor::findCorners(corridor, navMesh, 3, wide, scratch, 10));
+    CHECK(wide.size() == 2 && std::fabs(wide[0].position[2] - 17) < 0.3 && std::fabs(wide[1].position[2] - 17) < 0.3);
+    std::printf("corner offset: z %.2f -> %.2f (2 m), %.2f (10 m)\n", plain[0].position[2], offset[0].position[2],
+                wide[0].position[2]);
 }
 
 void testGeometry() {
@@ -202,6 +246,57 @@ void testCrowd(const NavMesh& navMesh) {
     std::printf("crowd: %d agents arrived\n", arrived);
 }
 
+/** with an avoidance interval of N, each update plans about 1/N of the agents, and they still arrive */
+void testStaggeredPlanning(const NavMesh& navMesh) {
+    Crowd crowd(0.4);
+    AgentParams params;
+    params.radius = 0.4;
+    params.height = 1.6;
+    params.maxAcceleration = 8;
+    params.maxSpeed = 3;
+    params.collisionQueryRange = 2.5;
+    params.separationWeight = 2;
+    params.updateFlags = CrowdUpdateFlags::ANTICIPATE_TURNS | CrowdUpdateFlags::OPTIMIZE_VIS | CrowdUpdateFlags::OPTIMIZE_TOPO |
+                         CrowdUpdateFlags::SEPARATION | CrowdUpdateFlags::OBSTACLE_AVOIDANCE;
+    params.obstacleAvoidanceUpdateInterval = 4;
+    params.obstacleAvoidance.velBias = 0.5;
+    params.obstacleAvoidance.adaptiveDivs = 5;
+    params.obstacleAvoidance.adaptiveRings = 2;
+    params.obstacleAvoidance.adaptiveDepth = 1;
+
+    FindNearestPolyResult target;
+    findNearestPoly(target, navMesh, {15, 0, 0}, {1, 1, 1}, defaultQueryFilter());
+    std::vector<int32_t> ids;
+    for (int i = 0; i < 16; i++) {
+        const int32_t id = crowd.addAgent(navMesh, {-15.0 + (i % 4) * 1.2, 0, -3.0 + (i / 4) * 1.2}, params);
+        CHECK(crowd.requestMoveTarget(id, target.nodeRef, target.position));
+        ids.push_back(id);
+    }
+
+    for (int frame = 0; frame < 1200; frame++) {
+        crowd.update(navMesh, 1.0 / 30);
+        int planning = 0;
+        for (int slot = 0; slot < crowd.agentCount(); slot++) planning += crowd.agentStore().planning[size_t(slot)];
+        CHECK(planning == 4);
+
+        // neighbour lists hold at most maxObstacleAvoidanceNeighbors, nearest first
+        std::vector<int32_t> neighborIds;
+        std::vector<double> neighborDistances;
+        const int count = crowd.agentNeighbors(ids[5], neighborIds, neighborDistances);
+        CHECK(count <= int(crowd.maxObstacleAvoidanceNeighbors));
+        for (int i = 1; i < count; i++) CHECK(neighborDistances[size_t(i - 1)] <= neighborDistances[size_t(i)]);
+    }
+
+    int arrived = 0;
+    for (const int32_t id : ids) {
+        Crowd::AgentSnapshot agent;
+        CHECK(crowd.getAgent(id, agent));
+        if (vec3::distance(agent.position, target.position) < 4) arrived++;
+    }
+    CHECK(arrived == int(ids.size()));
+    std::printf("staggered planning: %d agents arrived\n", arrived);
+}
+
 } // namespace
 
 int main() {
@@ -209,8 +304,10 @@ int main() {
     const Mesh mesh = createLevel();
     NavMesh solo;
     testSolo(mesh, solo);
+    testCornerOffset(solo);
     testTiled(mesh);
     testCrowd(solo);
+    testStaggeredPlanning(solo);
     std::printf("smoke ok\n");
     return 0;
 }

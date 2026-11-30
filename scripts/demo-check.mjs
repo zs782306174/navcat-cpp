@@ -175,6 +175,12 @@ try {
             input.dispatchEvent(new Event('input'));
             return row.querySelector('.value').textContent;
         })()`);
+    const setCheckbox = (label, checked) =>
+        evaluate(`(() => {
+            const row = [...document.querySelectorAll('#panel label.check')].find((r) => r.textContent.startsWith(${JSON.stringify(label)}));
+            const input = row.querySelector('input');
+            if (input.checked !== ${checked}) input.click();
+        })()`);
     const stats = () => evaluate('window.demo.stats');
     const waitForDemo = async () => {
         for (let i = 0; i < 80; i++) {
@@ -205,9 +211,21 @@ try {
     await sleep(200);
     const withTarget = await evaluate('window.demo.agents.filter((a) => a.target).length');
     expect('clicking the ground sets a target for every agent', withTarget === 24, `${withTarget}/24`);
+    // one team of 24: half of sqrt(24) * 2.5 * radius 0.4
+    const teamOffset = (Math.sqrt(24) * 2.5 * 0.4) / 2;
+    const offsets = await evaluate('window.demo.agents.map((a) => a.cornerOffset)');
+    expect('agents sharing a target turn wide by half the team width', offsets.every((o) => Math.abs(o - teamOffset) < 1e-9), `${offsets[0].toFixed(2)} m`);
+    await setCheckbox('Wide turns', false);
+    expect('unchecking "Wide turns" clears the offset', await evaluate('window.demo.agents.every((a) => a.cornerOffset === 0)'));
+    await setCheckbox('Wide turns', true);
+    await setSlider('Avoidance interval', 2);
+    expect('the Avoidance interval slider sets how often agents re-plan', (await evaluate('window.demo.settings.agent.avoidanceInterval')) === 2);
+    await setSlider('Avoidance interval', 6);
     await sleep(3000);
     s = await stats();
     expect('agents walk to the target', s.walking + s.arrived === 24, `walking ${s.walking}, arrived ${s.arrived}`);
+    const statsText = await evaluate("document.getElementById('stats').textContent");
+    expect('the stats panel shows crowd.update per call', /crowd\.update +[\d.]+ ms per call/.test(statsText) && s.updateMs > 0, `${s.updateMs.toFixed(2)} ms`);
     await screenshot('2-walking.png');
 
     await key('3');

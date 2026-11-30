@@ -582,6 +582,10 @@ GetPolyHeightResult& getPolyHeight(GetPolyHeightResult& result, const NavMeshTil
     return result;
 }
 
+double getPolyHeightInside(const NavMeshTile& tile, const NavMeshPoly& poly, int polyIndex, const Vec3& pos) {
+    return getDetailMeshHeight(tile, poly, polyIndex, pos);
+}
+
 double getClosestPointOnDetailEdges(Vec3& outClosestPoint, const NavMeshTile& tile, const NavMeshPoly& poly, int polyIndex,
                                     const Vec3& pos, bool onlyBoundary) {
     // a missing detail mesh is treated as empty
