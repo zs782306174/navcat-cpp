@@ -272,7 +272,18 @@ try {
     expect('the resized map generates', !(await evaluate('window.demo.navMeshDirty')) && s.agents === 24, `${s.polys} polys`);
 
     await key('6');
-    const agent = await evaluate('(() => { const a = window.demo.agents[3]; return { id: a.id, p: window.demo.crowd.getAgent(a.id).position }; })()');
+    // the agent nearest to the camera, so no other agent hides it
+    const agent = await evaluate(`(() => {
+        const d = window.demo;
+        const c = d.camera.position;
+        let best = null;
+        for (const a of d.agents) {
+            const p = d.crowd.getAgent(a.id).position;
+            const dist = Math.hypot(p[0] - c.x, p[1] + 0.9 - c.y, p[2] - c.z);
+            if (!best || dist < best.dist) best = { id: a.id, p, dist };
+        }
+        return best;
+    })()`);
     await click(await project(agent.p[0], agent.p[1] + 0.9, agent.p[2]));
     await sleep(300);
     expect('clicking an agent in select mode selects it', (await evaluate('window.demo.selectedId')) === agent.id);

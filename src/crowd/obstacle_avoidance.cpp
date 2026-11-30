@@ -17,7 +17,9 @@ double vdist2D(double ax, double az, double bx, double bz) {
 }
 
 /** Prepares obstacles for sampling: side information and the per-solve terms of processSample. */
-void prepareObstacles(ObstacleAvoidanceQuery& query, const Vec3& pos, double rad, const Vec3& dvel) {
+void prepareObstacles(ObstacleAvoidanceQuery& query, const Vec3& pos, double rad, const Vec3& vel, const Vec3& dvel) {
+    const double desiredSpeed = std::sqrt(dvel[0] * dvel[0] + dvel[2] * dvel[2]);
+
     // prepare circular obstacles
     for (int i = 0; i < query.circleCount; i++) {
         const size_t index = size_t(i);
@@ -56,6 +58,19 @@ void prepareObstacles(ObstacleAvoidanceQuery& query, const Vec3& pos, double rad
         query.circleOffsetX[index] = offsetX;
         query.circleOffsetZ[index] = offsetZ;
         query.circleDistanceTerm[index] = offsetX * offsetX + offsetZ * offsetZ - combinedRadius * combinedRadius;
+
+        // A neighbour ahead (within 60 degrees of the desired direction) that walks the
+        // same way (desired velocities within 60 degrees) does not make room for the
+        // agents behind it, so it gets a plain velocity obstacle instead of the
+        // reciprocal one. The reciprocal one makes a follower hold back behind a leader
+        // that is driving away, so a group starting from rest stretches out.
+        const double otherSpeed = std::sqrt(desiredVelocityX * desiredVelocityX + desiredVelocityZ * desiredVelocityZ);
+        const bool leads = desiredSpeed > 0.01 && otherSpeed > 0.01 &&
+                           directionX * dvel[0] + directionZ * dvel[2] > 0.5 * desiredSpeed &&
+                           desiredVelocityX * dvel[0] + desiredVelocityZ * dvel[2] > 0.5 * desiredSpeed * otherSpeed;
+        query.circleVelocityScale[index] = leads ? 1 : 2;
+        query.circleOwnVelocityX[index] = leads ? 0 : vel[0];
+        query.circleOwnVelocityZ[index] = leads ? 0 : vel[2];
     }
 
     // prepare segment obstacles
@@ -110,9 +125,12 @@ double processSample(const ObstacleAvoidanceQuery& query, double vcandX, double 
     // check circular obstacles
     for (int i = 0; i < query.circleCount; i++) {
         const size_t index = size_t(i);
-        // RVO (Reciprocal Velocity Obstacles)
-        const double relativeVelocityX = vcandX * 2 - velX - query.circleVelocityX[index];
-        const double relativeVelocityZ = vcandZ * 2 - velZ - query.circleVelocityZ[index];
+        // RVO (Reciprocal Velocity Obstacles), or a plain velocity obstacle for a
+        // neighbour ahead walking the same way (see prepareObstacles)
+        const double relativeVelocityX =
+            vcandX * query.circleVelocityScale[index] - query.circleOwnVelocityX[index] - query.circleVelocityX[index];
+        const double relativeVelocityZ =
+            vcandZ * query.circleVelocityScale[index] - query.circleOwnVelocityZ[index] - query.circleVelocityZ[index];
 
         // side bias
         const double directionDot =
@@ -262,6 +280,9 @@ ObstacleAvoidanceQuery createObstacleAvoidanceQuery(int maxCircles, int maxSegme
     query.circleOffsetX.assign(circles, 0.0);
     query.circleOffsetZ.assign(circles, 0.0);
     query.circleDistanceTerm.assign(circles, 0.0);
+    query.circleVelocityScale.assign(circles, 2.0);
+    query.circleOwnVelocityX.assign(circles, 0.0);
+    query.circleOwnVelocityZ.assign(circles, 0.0);
     query.segmentStartX.assign(segments, 0.0);
     query.segmentStartZ.assign(segments, 0.0);
     query.segmentEndX.assign(segments, 0.0);
@@ -295,6 +316,9 @@ void setObstacleAvoidanceCircleCapacity(ObstacleAvoidanceQuery& query, double ma
         growFloat64(query.circleOffsetX, capacity);
         growFloat64(query.circleOffsetZ, capacity);
         growFloat64(query.circleDistanceTerm, capacity);
+        growFloat64(query.circleVelocityScale, capacity);
+        growFloat64(query.circleOwnVelocityX, capacity);
+        growFloat64(query.circleOwnVelocityZ, capacity);
     }
 
     query.maxCircles = capacity;
@@ -347,7 +371,7 @@ void addSegmentObstacle(ObstacleAvoidanceQuery& query, const Vec3& p, const Vec3
 
 int sampleVelocityGrid(ObstacleAvoidanceQuery& query, const Vec3& pos, double rad, double vmax, const Vec3& vel, const Vec3& dvel,
                        const ObstacleAvoidanceParams& params, Vec3& outVelocity) {
-    prepareObstacles(query, pos, rad, dvel);
+    prepareObstacles(query, pos, rad, vel, dvel);
 
     query.params = params;
     query.invHorizTime = 1.0 / query.params.horizTime;
@@ -395,7 +419,7 @@ int sampleVelocityGrid(ObstacleAvoidanceQuery& query, const Vec3& pos, double ra
 
 int sampleVelocityAdaptive(ObstacleAvoidanceQuery& query, const Vec3& pos, double rad, double vmax, const Vec3& vel,
                            const Vec3& dvel, const ObstacleAvoidanceParams& params, Vec3& outVelocity) {
-    prepareObstacles(query, pos, rad, dvel);
+    prepareObstacles(query, pos, rad, vel, dvel);
 
     query.params = params;
     query.invHorizTime = 1.0 / query.params.horizTime;

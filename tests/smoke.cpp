@@ -297,6 +297,81 @@ void testStaggeredPlanning(const NavMesh& navMesh) {
     std::printf("staggered planning: %d agents arrived\n", arrived);
 }
 
+/**
+ * Agents ahead are not obstacles for the agents behind that walk the same way:
+ * a follower may match a leader that drives away, separation does not push the
+ * back of a group back, and a group starting from rest does not stretch out.
+ */
+void testFollowers(const NavMesh& navMesh) {
+    // a leader 1 m ahead drives away at 3 m/s; the follower starts from rest
+    obstacle_avoidance::ObstacleAvoidanceQuery query = obstacle_avoidance::createObstacleAvoidanceQuery(6, 8);
+    obstacle_avoidance::resetObstacleAvoidanceQuery(query);
+    obstacle_avoidance::addCircleObstacle(query, {0, 0, 1}, 0.4, {0, 0, 3}, {0, 0, 3});
+    ObstacleAvoidanceParams low = DEFAULT_OBSTACLE_AVOIDANCE_PARAMS;
+    low.velBias = 0.5;
+    low.adaptiveDivs = 5;
+    low.adaptiveRings = 2;
+    low.adaptiveDepth = 1;
+    Vec3 velocity{0, 0, 0};
+    obstacle_avoidance::sampleVelocityAdaptive(query, {0, 0, 0}, 0.4, 3, {0, 0, 0}, {0, 0, 3}, low, velocity);
+    const double followerSpeed = velocity[2];
+
+    AgentParams params;
+    params.radius = 0.4;
+    params.height = 1.6;
+    params.maxAcceleration = 8;
+    params.maxSpeed = 3;
+    params.collisionQueryRange = 2.5;
+    params.separationWeight = 2;
+
+    // separation from an agent straight ahead does not slow the agent behind it
+    double behindSpeed = 0;
+    {
+        Crowd crowd(0.4);
+        params.updateFlags = CrowdUpdateFlags::SEPARATION;
+        crowd.addAgent(navMesh, {-16, 0, 1}, params);
+        const int32_t behind = crowd.addAgent(navMesh, {-16, 0, 0}, params);
+        FindNearestPolyResult target;
+        findNearestPoly(target, navMesh, {-16, 0, 18}, {1, 1, 1}, defaultQueryFilter());
+        CHECK(crowd.requestMoveTarget(behind, target.nodeRef, target.position));
+        crowd.update(navMesh, 1.0 / 30);
+        crowd.update(navMesh, 1.0 / 30);
+        Crowd::AgentSnapshot agent;
+        CHECK(crowd.getAgent(behind, agent));
+        behindSpeed = agent.desiredVelocity[2];
+    }
+
+    // a 5 x 5 block starting from rest walks north without stretching out
+    Crowd crowd(0.4);
+    params.updateFlags = CrowdUpdateFlags::ANTICIPATE_TURNS | CrowdUpdateFlags::OPTIMIZE_VIS | CrowdUpdateFlags::OPTIMIZE_TOPO |
+                         CrowdUpdateFlags::SEPARATION | CrowdUpdateFlags::OBSTACLE_AVOIDANCE;
+    params.obstacleAvoidance = low;
+    params.obstacleAvoidanceUpdateInterval = 6;
+    FindNearestPolyResult target;
+    findNearestPoly(target, navMesh, {-16, 0, 18}, {1, 1, 1}, defaultQueryFilter());
+    std::vector<int32_t> ids;
+    for (int i = 0; i < 25; i++) {
+        const int32_t id = crowd.addAgent(navMesh, {-18.0 + (i % 5), 0, -5.0 + (i / 5)}, params);
+        CHECK(crowd.requestMoveTarget(id, target.nodeRef, target.position));
+        ids.push_back(id);
+    }
+    for (int frame = 0; frame < 120; frame++) crowd.update(navMesh, 1.0 / 30);
+    double front = -INF;
+    double back = INF;
+    for (const int32_t id : ids) {
+        Crowd::AgentSnapshot agent;
+        CHECK(crowd.getAgent(id, agent));
+        front = js::max(front, agent.position[2]);
+        back = js::min(back, agent.position[2]);
+    }
+    const double length = front - back;
+    std::printf("followers: follower %.2f m/s, behind %.2f m/s, 5 x 5 block %.1f m long after 4 s (4 m at the start)\n",
+                followerSpeed, behindSpeed, length);
+    CHECK(followerSpeed > 2.5);
+    CHECK(behindSpeed > 2.9);
+    CHECK(length < 8);
+}
+
 } // namespace
 
 int main() {
@@ -308,6 +383,7 @@ int main() {
     testTiled(mesh);
     testCrowd(solo);
     testStaggeredPlanning(solo);
+    testFollowers(solo);
     std::printf("smoke ok\n");
     return 0;
 }

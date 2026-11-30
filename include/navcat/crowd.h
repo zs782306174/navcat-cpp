@@ -65,6 +65,15 @@ struct ObstacleAvoidanceQuery {
     std::vector<double> circleOffsetX;
     std::vector<double> circleOffsetZ;
     std::vector<double> circleDistanceTerm;
+    /**
+     * per solve: the relative velocity of a sample is sample * scale - own - circle
+     * velocity. Reciprocal (scale 2, own = the agent's velocity) for most circles;
+     * a plain velocity obstacle (scale 1, own 0) for a circle ahead that walks the
+     * same way, since that agent does not make room for the agents behind it.
+     */
+    std::vector<double> circleVelocityScale;
+    std::vector<double> circleOwnVelocityX;
+    std::vector<double> circleOwnVelocityZ;
 
     /* segment obstacles, sized to maxSegments */
     std::vector<double> segmentStartX;
@@ -365,7 +374,11 @@ struct AgentParams {
     double collisionQueryRange = 0;
     /** Path visibility optimization range. < 0 or NaN means unset: radius * 30 */
     double pathOptimizationRange = -1;
-    /** Separation weight, only applied with CrowdUpdateFlags::SEPARATION */
+    /**
+     * Separation weight, only applied with CrowdUpdateFlags::SEPARATION. Separation
+     * pushes an agent away from its neighbours, but not back along its walking
+     * direction, so the agents ahead do not slow down the back of a group.
+     */
     double separationWeight = 0;
     /**
      * Pushes path corners this far (in world units) to the outer side of each

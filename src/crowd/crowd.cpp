@@ -1542,8 +1542,21 @@ void Crowd::updateSteering() {
         if ((store.updateFlags[s] & CrowdUpdateFlags::SEPARATION) != 0) {
             const double w = store.separationCount[s];
             if (w > 0.0001) {
-                desiredX += store.separationX[s] / w;
-                desiredZ += store.separationZ[s] / w;
+                double pushX = store.separationX[s] / w;
+                double pushZ = store.separationZ[s] / w;
+                // The agents ahead do not push this one back along its walking direction:
+                // the agents at the front are already at full speed, so only the back of a
+                // group would be slowed, and with one top speed it never catches up again.
+                const double walkSpeed = length2D(desiredX, desiredZ);
+                if (walkSpeed > 0.001) {
+                    const double forward = (pushX * desiredX + pushZ * desiredZ) / walkSpeed;
+                    if (forward < 0) {
+                        pushX -= forward * desiredX / walkSpeed;
+                        pushZ -= forward * desiredZ / walkSpeed;
+                    }
+                }
+                desiredX += pushX;
+                desiredZ += pushZ;
 
                 // clamp desired velocity to desired speed
                 const double speedSqr = desiredX * desiredX + desiredZ * desiredZ;
