@@ -52,8 +52,9 @@ const freePort = () =>
         });
     });
 
-// messages the software renderer prints for screenshots; not page problems
-const BENIGN = [/GPU stall due to ReadPixels/, /GL Driver Message/];
+// messages the software renderer prints for screenshots; not page problems (the blit one shows up for a
+// screenshot taken while a target area fills, and goes away without that screenshot)
+const BENIGN = [/GPU stall due to ReadPixels/, /GL Driver Message/, /glBlitFramebuffer: Blit feedback loop/];
 
 fs.rmSync(outDir, { recursive: true, force: true });
 fs.mkdirSync(outDir, { recursive: true });
@@ -218,6 +219,10 @@ try {
     await setCheckbox('Wide turns', false);
     expect('unchecking "Wide turns" clears the offset', await evaluate('window.demo.agents.every((a) => a.cornerOffset === 0)'));
     await setCheckbox('Wide turns', true);
+    await setCheckbox('Keep abreast', false);
+    const abreastOff = await evaluate('window.demo.settings.agent.abreast');
+    await setCheckbox('Keep abreast', true);
+    expect('the Keep abreast checkbox switches ABREAST', abreastOff === false && (await evaluate('window.demo.settings.agent.abreast')) === true);
     await setSlider('Avoidance interval', 2);
     expect('the Avoidance interval slider sets how often agents re-plan', (await evaluate('window.demo.settings.agent.avoidanceInterval')) === 2);
     await setSlider('Avoidance interval', 6);
@@ -226,7 +231,27 @@ try {
     expect('agents walk to the target', s.walking + s.arrived === 24, `walking ${s.walking}, arrived ${s.arrived}`);
     const statsText = await evaluate("document.getElementById('stats').textContent");
     expect('the stats panel shows crowd.update per call', /crowd\.update +[\d.]+ ms per call/.test(statsText) && s.updateMs > 0, `${s.updateMs.toFixed(2)} ms`);
+    expect('the stats panel shows the walking team width', /team width +[\d.]+ m across/.test(statsText) && s.teamWidth?.width > 0, `${s.teamWidth?.width.toFixed(2)} m`);
     await screenshot('2-walking.png');
+
+    // with "Follow a flow field", the next target is baked once and every agent follows that field
+    await setCheckbox('Follow a flow field', true);
+    await click(await project(-15, 0, 8));
+    await sleep(500);
+    let field = await evaluate('window.demo.flowField');
+    const following = await evaluate('window.demo.agents.filter((a) => a.flowField).length');
+    expect(
+        'with "Follow a flow field", a target bakes one flow field for all agents',
+        following === 24 && field?.inUse === 1 && field.revision === 1 && field.polys > 0,
+        field ? `${field.polys} polys in ${field.bakeMs.toFixed(2)} ms, ${following}/24 agents` : 'no field drawn',
+    );
+    expect('the flow field is drawn as one arrow per reachable polygon', field?.arrows > 0 && field.arrows <= field.polys, `${field?.arrows} arrows`);
+    await sleep(2500);
+    s = await stats();
+    expect('agents walk along the flow field', s.walking + s.arrived === 24, `walking ${s.walking}, arrived ${s.arrived}`);
+    const fieldStats = await evaluate("document.getElementById('stats').textContent");
+    expect('the stats panel shows the flow field bake', /flow field +\d+ polys reachable, baked in [\d.]+ ms/.test(fieldStats));
+    await screenshot('2b-flow-field.png');
 
     await key('3');
     const cubesBefore = await evaluate('window.demo.cubes.length');
@@ -270,6 +295,8 @@ try {
     await sleep(800);
     s = await stats();
     expect('the resized map generates', !(await evaluate('window.demo.navMeshDirty')) && s.agents === 24, `${s.polys} polys`);
+    field = await evaluate('window.demo.flowField');
+    expect('flow-field targets are baked again on the new nav mesh', field?.inUse === 1 && field.arrows > 0, `${field?.polys} polys`);
 
     await key('6');
     // the agent nearest to the camera, so no other agent hides it
@@ -288,6 +315,89 @@ try {
     await sleep(300);
     expect('clicking an agent in select mode selects it', (await evaluate('window.demo.selectedId')) === agent.id);
     await screenshot('4-final.png');
+
+    // the Channel preset: a liquid flow-field team pours out of the room through the L-shaped channel
+    await evaluate(`(() => {
+        const d = window.demo;
+        d.setWorldSize(40);
+        d.loadPreset('Channel');
+        d.rebuildNavMesh();
+        d.clearAgents();
+        for (let i = 0; i < 80; i++) d.addAgentAt(-18 + (i % 10) * 0.9, 0, -3.6 + Math.floor(i / 10) * 0.9);
+        d.settings.sim.speed = 4;
+        d.setTarget(15, 0, 16);
+    })()`);
+    const outOfChannel = `window.demo.agents.filter((a) => {
+        const [x, , z] = window.demo.crowd.getAgent(a.id).position;
+        return !(x < -8 || (x < 7 && z > -3 && z < 3) || (x > 1 && x < 7 && z > -3 && z < 12));
+    }).length`;
+    // (the stats and the drawn flow field catch up on the next frames)
+    await sleep(300);
+    s = await stats();
+    expect('the Channel preset generates, with 80 flow-field agents in the room', s.agents === 80 && (await evaluate('window.demo.flowField?.inUse')) === 1, `${s.polys} polys`);
+    await sleep(1700);
+    await screenshot('5-channel.png');
+    await sleep(8000);
+    const out = await evaluate(outOfChannel);
+    expect('a liquid team pours through the channel', out >= 72, `${out}/80 through after about 40 s of simulation at 4x`);
+
+    // Shift+drag in target mode draws a target area out from its centre: the drag is the half axis across it,
+    // the wheel sets its depth, which starts out fitting the team; the team fills it from the far end
+    await evaluate(`(() => {
+        const d = window.demo;
+        d.loadPreset('Sample');
+        d.rebuildNavMesh();
+        d.clearAgents();
+        for (let i = 0; i < 40; i++) d.addAgentAt(-15 + (i % 8) * 0.9, 0, -2 + Math.floor(i / 8) * 0.9);
+    })()`);
+    await key('1');
+    const areaFrom = await project(13, 0, -14);
+    const areaTo = await project(16, 0, -12.5);
+    const shift = 8;
+    const cameraBefore = await evaluate('window.demo.camera.position.toArray()');
+    await mouse('mouseMoved', areaFrom.x, areaFrom.y);
+    await mouse('mousePressed', areaFrom.x, areaFrom.y, { button: 'left', buttons: 1, clickCount: 1, modifiers: shift });
+    for (let i = 1; i <= 8; i++) {
+        const x = areaFrom.x + ((areaTo.x - areaFrom.x) * i) / 8;
+        const y = areaFrom.y + ((areaTo.y - areaFrom.y) * i) / 8;
+        await mouse('mouseMoved', x, y, { button: 'left', buttons: 1, modifiers: shift });
+    }
+    await send('Input.dispatchMouseEvent', { type: 'mouseWheel', x: areaTo.x, y: areaTo.y, deltaX: 0, deltaY: -100, buttons: 1, modifiers: shift });
+    await sleep(100);
+    await mouse('mouseReleased', areaTo.x, areaTo.y, { button: 'left', buttons: 0, clickCount: 1, modifiers: shift });
+    await sleep(300);
+    const areas = await evaluate('window.demo.agents.map((a) => a.area && JSON.stringify(a.area))');
+    const drawnArea = areas[0] && JSON.parse(areas[0]);
+    const fitted = drawnArea && (await evaluate(`window.demo.fittingHalfDepth(${drawnArea.halfWidth}, 40)`));
+    expect(
+        'Shift+drag from a centre sends every agent into one area, the drag setting its half width and facing',
+        areas.every((a) => a === areas[0]) &&
+            drawnArea &&
+            Math.hypot(drawnArea.center[0] - 13, drawnArea.center[2] + 14) < 0.3 &&
+            Math.abs(drawnArea.halfWidth - Math.hypot(3, 1.5)) < 0.3 &&
+            Math.abs(drawnArea.angle - Math.atan2(-1.5, 3)) < 0.1,
+        drawnArea ? `${(drawnArea.halfWidth * 2).toFixed(1)} x ${(drawnArea.halfDepth * 2).toFixed(1)} m at ${((drawnArea.angle * 180) / Math.PI).toFixed(0)}°` : 'no area',
+    );
+    expect('its depth starts out fitting the team and the wheel deepens it', drawnArea && Math.abs(drawnArea.halfDepth - fitted * 1.1) < 1e-9, `half depth ${fitted?.toFixed(2)} m fitted`);
+    const cameraAfter = await evaluate('window.demo.camera.position.toArray()');
+    expect('the wheel does not zoom while an area is drawn', cameraAfter.every((v, i) => Math.abs(v - cameraBefore[i]) < 1e-6));
+    await evaluate('window.demo.settings.sim.speed = 4');
+    await sleep(2500);
+    await screenshot('6-area-filling.png');
+    // the simulation runs in real time (4x), so a slow machine fills the area later: wait for it, 20 s at most
+    const filled = (stats) => stats && stats.taken === Math.min(40, stats.slots) && stats.waiting === 40 - stats.taken;
+    let area = await evaluate('window.demo.areaStats');
+    for (let i = 0; i < 40 && !filled(area); i++) {
+        await sleep(500);
+        area = await evaluate('window.demo.areaStats');
+    }
+    expect(
+        'the team fills the area slot by slot, the agents that do not fit wait outside',
+        filled(area),
+        `${area?.taken}/${area?.slots} slots taken, ${area?.waiting} waiting`,
+    );
+    await screenshot('7-area-filled.png');
+    await evaluate('window.demo.settings.sim.speed = 1');
 
     expect('no page errors or console warnings', problems.length === 0, problems.slice(0, 5).join(' | '));
 } catch (error) {

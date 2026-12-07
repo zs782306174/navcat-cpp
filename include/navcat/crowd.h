@@ -238,6 +238,26 @@ struct Scratch {
 
 PathCorridor create();
 
+/**
+ * The path legs into the first two corners of the last findCorners call, kept by
+ * the caller between calls, for cornerOffset. The leg into the first corner starts
+ * behind the agent, so it is taken from the call that still saw that corner second;
+ * a pushed agent then heads back to the turn point instead of taking its new
+ * position for the leg. An agent walking wide of a corner also sees past it before
+ * it has turned there; a kept corner the straight path no longer has is put back
+ * until the agent has passed its turn point.
+ */
+struct CornerLegs {
+    int32_t count = 0;
+    /** the corners as the straight path gives them (not offset) */
+    std::array<Vec3, 2> corners{};
+    std::array<NodeRef, 2> nodeRefs{};
+    /** unit xz direction of the leg into each corner */
+    std::array<Vec2, 2> directions{};
+    /** where each corner was moved to (its turn point) */
+    std::array<Vec3, 2> turns{};
+};
+
 void reset(PathCorridor& corridor, NodeRef ref, const Vec3& position);
 
 /** The path is copied into the corridor. */
@@ -264,11 +284,14 @@ bool movePosition(PathCorridor& corridor, const Vec3& newPos, const NavMesh& nav
  * With cornerOffset > 0, every corner between two path points is pushed to the
  * outer side of its turn so that both legs pass cornerOffset away from the
  * original corner (turns sharper than 90 degrees count as 90). The push is
- * limited to half the free space on that side (raycast with `filter`), so a
- * passage narrower than 2 * cornerOffset puts the corner on its centreline.
+ * limited to half the free space on that side and across the passage after the
+ * turn (raycasts with `filter`), so a passage narrower than 2 * cornerOffset puts
+ * the corner on its centreline. `legs` (may be null) carries the legs from call
+ * to call, see CornerLegs.
  */
 bool findCorners(const PathCorridor& corridor, const NavMesh& navMesh, int maxCorners, std::vector<StraightPathPoint>& outCorners,
-                 Scratch& scratch, double cornerOffset = 0, const QueryFilter& filter = defaultQueryFilter());
+                 Scratch& scratch, double cornerOffset = 0, const QueryFilter& filter = defaultQueryFilter(),
+                 CornerLegs* legs = nullptr);
 
 bool corridorIsValid(const PathCorridor& corridor, int maxLookAhead, const NavMesh& navMesh, const QueryFilter& filter);
 
@@ -309,6 +332,28 @@ constexpr uint32_t OBSTACLE_AVOIDANCE = 2;
 constexpr uint32_t SEPARATION = 4;
 constexpr uint32_t OPTIMIZE_VIS = 8;
 constexpr uint32_t OPTIMIZE_TOPO = 16;
+/**
+ * For a team that should pour through passages like a liquid; applies to agents
+ * that follow a flow field (Crowd::requestMoveFlowField) or move into an area
+ * (Crowd::requestMoveArea) only. The agents of one flow field or area do not
+ * avoid each other but pack until they touch (collisions keep them apart; they
+ * still avoid walls and other agents), plan every update (the obstacle avoidance
+ * update interval does not apply) and do not anticipate turns.
+ */
+constexpr uint32_t LIQUID = 32;
+/**
+ * Keeps a team (the agents walking to one target) abreast: an agent ahead of its
+ * team's front line slows down, to a quarter of its speed at most, until the line
+ * is level with it. The team's way is the mean way of its front part, the agents
+ * within 3 m of its leader; across that way the front part is cut into bands 2.5
+ * maxAgentRadius wide, and the line is the furthest back of the bands' leaders. So
+ * a team front pointing ahead flattens, and in a turn the inner side waits for the
+ * outer one; agents behind the line, and stragglers more than 3 m behind the
+ * leader, walk as they would, except that an agent right behind a waiting teammate
+ * keeps its distance to it instead of pushing it on. The team stops keeping abreast
+ * once its first agent arrives, and the others crowd in around the target.
+ */
+constexpr uint32_t ABREAST = 64;
 } // namespace CrowdUpdateFlags
 
 /** Numeric stages recorded by the optional crowd profiler. */
@@ -360,6 +405,19 @@ CrowdUpdateProfile createUpdateProfile();
 
 /** resetUpdateProfile: zeroes the counters, keeps `enabled` */
 void resetUpdateProfile(CrowdUpdateProfile& profile);
+
+/**
+ * A rotated rectangle on the ground to move agents into (Crowd::requestMoveArea):
+ * halfWidth along (cos angle, 0, -sin angle) and halfDepth along
+ * (sin angle, 0, cos angle) from the center, the local x and z axes of an object
+ * rotated by `angle` radians about y (as three.js rotation.y).
+ */
+struct TargetArea {
+    Vec3 center{0, 0, 0};
+    double halfWidth = 0;
+    double halfDepth = 0;
+    double angle = 0;
+};
 
 struct AgentParams {
     /** Agent radius (in world units), used for collision detection and avoidance calculations */
@@ -438,8 +496,16 @@ struct AgentData {
     local_boundary::LocalBoundary boundary;
     SlicedNodePathQuery slicedQuery;
     std::vector<StraightPathPoint> corners;
+    /** the legs into the corners, kept for cornerOffset */
+    path_corridor::CornerLegs cornerLegs;
 
     bool targetReplan = false;
+    /** FlowFieldEntry::revision the corridor was built from */
+    uint32_t flowFieldRevision = 0;
+    /** with an area target (AgentStore::area): its crowd::AreaPhase, the claimed slot (-1 for none) and how it walks there */
+    int32_t areaPhase = 0;
+    int32_t areaSlot = -1;
+    bool areaFlowField = false;
 
     /**
      * What the public agent shows for an agent that is not WALKING. Only the
@@ -498,6 +564,10 @@ struct AgentStore {
     std::vector<double> avoidanceUpdateTick;
     /** steering: the corridor ends at the final target; refreshed when the agent plans */
     std::vector<uint8_t> finalGoal;
+    /** index into the crowd's flow fields, -1 when the agent does not follow one */
+    std::vector<int32_t> flowField;
+    /** index into the crowd's areas, -1 when the agent has no area target */
+    std::vector<int32_t> area;
     /**
      * 1 when the agent plans this update: corners, steering, nearest neighbours,
      * local boundary and avoidance. See AgentParams::obstacleAvoidanceUpdateInterval.
@@ -599,6 +669,79 @@ constexpr int32_t MAX_SHARED_PATHS = 4096;
 constexpr double DEFAULT_MAX_OBSTACLE_AVOIDANCE_NEIGHBORS = 6;
 constexpr double DEFAULT_MAX_COLLISION_ITERATIONS = 8;
 
+/**
+ * A flow field shared by the agents that requested the same target (target
+ * ref, target position and query filter). Free while `users` is 0.
+ */
+struct FlowFieldEntry {
+    FlowField field;
+    int32_t users = 0;
+    /** bumped by every bake, 0 until the first bake */
+    uint32_t revision = 0;
+    /** duration of the last bake in milliseconds */
+    double bakeMs = 0;
+};
+
+/** AgentData::areaPhase */
+namespace AreaPhase {
+/** requested; the walk to the area starts with the next update */
+constexpr int32_t REQUESTED = 0;
+/** walking to the area */
+constexpr int32_t APPROACHING = 1;
+/** walking to (or standing on) its slot */
+constexpr int32_t SLOT = 2;
+/** arrived while every slot was taken: stands outside the area until one is free */
+constexpr int32_t WAITING = 3;
+} // namespace AreaPhase
+
+/**
+ * An area that its agents fill like a liquid fills a container, shared by the
+ * agents that requested the same area with the same query filter. Free while
+ * `users` is 0.
+ */
+struct AreaEntry {
+    TargetArea area;
+    QueryFilter filter;
+    int32_t users = 0;
+    /** the nav mesh and revision the approach and slots belong to, null before the first update */
+    const NavMesh* navMesh = nullptr;
+    int64_t navMeshRevision = -1;
+    /** where the agents walk until they claim a slot: the walkable point nearest the center, INVALID_NODE_REF when none */
+    NodeRef approachRef = INVALID_NODE_REF;
+    Vec3 approachPosition{0, 0, 0};
+
+    /**
+     * Slots, built when the first agent arrives: packed rows across the width
+     * axis, from the one of its two edges further from where that agent came in
+     * (the far row first). Only walkable slots that can be reached from the
+     * approach point are kept.
+     */
+    bool slotsBuilt = false;
+    Vec2 fillDirection{0, 0};
+    std::vector<Vec3> slots;
+    std::vector<NodeRef> slotRefs;
+    /** per slot: its row, 0 is the far row */
+    std::vector<int32_t> slotRows;
+    /** per slot: the agent id that claimed it, -1 while free */
+    std::vector<int32_t> slotOwners;
+    int32_t freeSlots = 0;
+};
+
+/** CrowdUpdateFlags::ABREAST: the agents walking to one target are a team */
+struct AbreastKey {
+    NodeRef targetRef = INVALID_NODE_REF;
+    Vec3 targetPosition{0, 0, 0};
+    bool operator==(const AbreastKey& o) const { return targetRef == o.targetRef && targetPosition == o.targetPosition; }
+};
+
+/** CrowdUpdateFlags::ABREAST: an agent of a team's front part, across and along the team's way */
+struct AbreastSample {
+    int32_t team = 0;
+    int32_t slot = 0;
+    double across = 0;
+    double progress = 0;
+};
+
 } // namespace crowd
 
 class Crowd {
@@ -638,6 +781,36 @@ public:
     int32_t addAgent(const NavMesh& navMesh, const Vec3& position, const AgentParams& params);
     bool removeAgent(int32_t id);
     bool requestMoveTarget(int32_t id, NodeRef targetRef, const Vec3& targetPos);
+    /**
+     * Like requestMoveTarget, but the agent follows a flow field instead of
+     * searching its own path. Agents that request the same target with the same
+     * query filter share one field, baked by the next update and baked again
+     * when the nav mesh revision changes. The corridor is the field's route from
+     * the agent's polygon, taken again from the field whenever the agent enters
+     * another polygon, so an agent pushed off its route gets the cheapest route
+     * from where it is. OPTIMIZE_VIS and OPTIMIZE_TOPO do not apply to it. The
+     * target state is FAILED when the agent's polygon cannot reach the target.
+     */
+    bool requestMoveFlowField(int32_t id, NodeRef targetRef, const Vec3& targetPos);
+    /**
+     * Moves the agent into a rectangular area, which the agents that request the
+     * same area (and query filter) fill like a liquid fills a container. The agent
+     * walks to the area's center, along a flow field when `flowField` is set (as
+     * requestMoveFlowField) or its own path otherwise. On reaching the area (the
+     * rectangle grown by 2 * maxAgentRadius) it claims a slot: the slots are packed
+     * rows, 2.1 * maxAgentRadius apart, across the area's width axis (each row runs
+     * along the depth), starting at the one of the two edges across the width axis
+     * that is further from where the first agent came in, and an agent takes the
+     * deepest free one (in its row, the one nearest to it), so the first to arrive
+     * go furthest in. It then walks to its slot and
+     * stops there, and walks back when the agents still coming in push it more than
+     * two radii off. With every slot taken it stops where it is, outside the area
+     * (as does an agent walking into the ones waiting there), and moves in when a
+     * slot becomes free. Only walkable slots that can be reached from the center
+     * are used. When the nav mesh changes, the slots are built again and the agents
+     * walk in again.
+     */
+    bool requestMoveArea(int32_t id, const TargetArea& area, bool flowField);
     bool requestMoveVelocity(int32_t id, const Vec3& velocity);
     bool resetMoveTarget(int32_t id);
 
@@ -705,6 +878,12 @@ public:
     const std::vector<NodeRef>* agentCorridorPath(int32_t id) const;
     const std::vector<StraightPathPoint>* agentCorners(int32_t id) const;
     const local_boundary::LocalBoundary* agentBoundary(int32_t id) const;
+    /** The flow field the agent follows, null when it follows none. */
+    const crowd::FlowFieldEntry* agentFlowField(int32_t id) const;
+    /** Flow fields in use by at least one agent. */
+    int flowFieldCount() const;
+    /** The area the agent moves into and its crowd::AreaPhase and slot (-1 for none), null without an area target. */
+    const crowd::AreaEntry* agentArea(int32_t id, int32_t* phase = nullptr, int32_t* slot = nullptr) const;
 
     /** Neighbour list (agent ids and squared distances) in CSR order. Returns the count. */
     int agentNeighbors(int32_t id, std::vector<int32_t>& ids, std::vector<double>& distSqr) const;
@@ -734,6 +913,8 @@ private:
     void updateLocalBoundaries(const NavMesh& navMesh);
     void updateCorners(const NavMesh& navMesh, double deltaTime);
     void updateOffMeshConnectionTriggers();
+    /** CrowdUpdateFlags::ABREAST: each flow-field team's front line */
+    void updateAbreastFronts();
     void updateSteering();
     void updateVelocityPlanning(int32_t maxAvoidanceNeighbors, double maxAvoidanceSamples, CrowdUpdateProfile* profile);
     void integrate(double deltaTime);
@@ -747,6 +928,28 @@ private:
     void stopAgentMotion(int32_t slot);
     double getDistanceToGoal(int32_t slot, double range) const;
 
+    /** index of the field for this target, shared with the agents already using it */
+    int32_t acquireFlowField(const QueryFilter& filter, NodeRef targetRef, const Vec3& targetPos);
+    /** drops the slot's flow field, if any */
+    void releaseFlowField(int32_t slot);
+    void bakeFlowFieldEntry(crowd::FlowFieldEntry& entry, const NavMesh& navMesh);
+    /** bakes the stale fields in use and gives the requesting flow-field agents their corridor */
+    void updateFlowFieldAgents(const NavMesh& navMesh);
+    void applyFlowFieldPath(int32_t slot, const NavMesh& navMesh);
+
+    /** requestMoveTarget without releasing a flow field or area */
+    void setMoveTarget(int32_t slot, NodeRef targetRef, const Vec3& targetPos);
+    /** setMoveTarget towards a shared flow field */
+    void setMoveFlowField(int32_t slot, NodeRef targetRef, const Vec3& targetPos);
+    int32_t acquireArea(const TargetArea& area, const QueryFilter& filter);
+    /** drops the slot's area and frees its area slot, if any */
+    void releaseArea(int32_t slot);
+    void buildAreaSlots(crowd::AreaEntry& entry, const NavMesh& navMesh, const Vec3& from);
+    /** gives the slot the deepest free area slot and sends it there; false when every slot is taken */
+    bool claimAreaSlot(int32_t slot, const NavMesh& navMesh);
+    /** walks area agents to their area, and on arrival to a slot */
+    void updateAreaAgents(const NavMesh& navMesh);
+
     crowd::SharedPathCache& getSharedPathCache(const NavMesh& navMesh);
     const std::vector<NodeRef>* getSharedPath(const NavMesh& navMesh, const QueryFilter& filter, NodeRef startRef,
                                               NodeRef targetRef, const Vec3& targetPosition);
@@ -759,6 +962,27 @@ private:
     /** slot ordered like agents_; kept apart so the per-frame corridor update reads them in sequence */
     std::vector<path_corridor::PathCorridor> corridors_;
     crowd::SharedPathCache sharedPathCache_;
+    /** indexed by AgentStore::flowField; free entries (users 0) are reused through flowFieldPool_ */
+    std::vector<crowd::FlowFieldEntry> flowFields_;
+    IndexPool flowFieldPool_;
+    /** indexed by AgentStore::area; free entries (users 0) are reused through areaPool_ */
+    std::vector<crowd::AreaEntry> areas_;
+    IndexPool areaPool_;
+    /** buildAreaSlots: what the area's approach point reaches */
+    FlowField areaReach_;
+    /**
+     * CrowdUpdateFlags::ABREAST, refreshed every update: per slot its team (-1 when
+     * it does not keep abreast) and how far along the team's way it is, per team its
+     * target, its way and its front line.
+     */
+    std::vector<int32_t> abreastTeams_;
+    std::vector<double> abreastProgress_;
+    std::vector<crowd::AbreastKey> abreastKeys_;
+    std::vector<Vec2> abreastWays_;
+    std::vector<double> abreastLines_;
+    std::vector<crowd::AbreastSample> abreastSamples_;
+    /** per slot: 1 when it leads its band of the team's front */
+    std::vector<uint8_t> abreastLeads_;
     /** set when setAgentParams changed a store updateFlags value since the last frame start */
     bool updateFlagsChanged_ = false;
 

@@ -9,6 +9,10 @@ constexpr double MIN_TARGET_DIST = 0.01;
 constexpr double CORNER_MIN_LEG = 0.001;
 /** the free-space ray starts this far out from the corner, inside a polygon */
 constexpr double CORNER_PROBE_DIST = 0.01;
+/** an agent this close to level with a corner's turn point (along the next leg) has turned there */
+constexpr double CORNER_PASS_DIST = 0.1;
+/** an agent this close to a corner's turn point has turned there */
+constexpr double CORNER_PASS_RADIUS = 1.0;
 constexpr Vec3 CORNER_PROBE_HALF_EXTENTS{0.1, 1.0, 0.1};
 /** sqrt(x * x + z * z): deterministic, and cheaper than the exact js::hypot this code does not need */
 inline double length2D(double x, double z) { return std::sqrt(x * x + z * z); }
@@ -61,12 +65,80 @@ bool polyContains(const NavMesh& navMesh, NodeRef nodeRef, double x, double z) {
 }
 
 /**
- * Pushes every corner between two points to the outer side of its turn (see
- * findCorners). Legs are measured between the original corners.
+ * Puts the kept corners (see CornerLegs) that the straight path dropped back in,
+ * in order, until the agent has passed their turn point: an agent walking wide of
+ * a corner sees past it before it has turned there.
+ */
+void restoreKeptCorners(std::vector<StraightPathPoint>& corners, const CornerLegs& legs) {
+    const Vec3 agent = corners[0].position;
+    // where the next kept corner goes: after the start, then after each kept corner found or put back
+    size_t at = 1;
+    for (int32_t k = 0; k < legs.count && at < corners.size(); k++) {
+        const Vec3& vertex = legs.corners[size_t(k)];
+        size_t found = 0;
+        for (size_t i = 1; i < corners.size() && found == 0; i++) {
+            const Vec3& position = corners[i].position;
+            if (position[0] == vertex[0] && position[1] == vertex[1] && position[2] == vertex[2]) found = i;
+        }
+        if (found != 0) {
+            at = found + 1;
+            continue;
+        }
+
+        // the way out of the corner: along the next kept leg (it starts at this corner), else to the point that follows
+        double outX = 0;
+        double outZ = 0;
+        if (k + 1 < legs.count) {
+            outX = legs.directions[size_t(k + 1)][0];
+            outZ = legs.directions[size_t(k + 1)][1];
+        } else {
+            const Vec3& next = corners[at].position;
+            outX = next[0] - vertex[0];
+            outZ = next[2] - vertex[2];
+            const double outLength = length2D(outX, outZ);
+            if (outLength < CORNER_MIN_LEG) continue;
+            outX /= outLength;
+            outZ /= outLength;
+        }
+
+        // passed once the agent is about level with the turn point it walked to (squeezed as offsetCorners put it),
+        // or near it: in a crowd the turn point itself is often taken
+        const Vec3& turn = legs.turns[size_t(k)];
+        if ((agent[0] - turn[0]) * outX + (agent[2] - turn[2]) * outZ >= -CORNER_PASS_DIST ||
+            length2D(agent[0] - turn[0], agent[2] - turn[2]) <= CORNER_PASS_RADIUS) {
+            continue;
+        }
+
+        StraightPathPoint point;
+        point.position = vertex;
+        point.nodeRef = legs.nodeRefs[size_t(k)];
+        corners.insert(corners.begin() + std::ptrdiff_t(at), point);
+        at++;
+    }
+}
+
+/** Index of the kept leg into a corner at this position (see CornerLegs), -1 when there is none. */
+int32_t findKeptLeg(const CornerLegs& legs, const Vec3& corner, double& legX, double& legZ) {
+    for (int32_t k = 0; k < legs.count; k++) {
+        const Vec3& kept = legs.corners[size_t(k)];
+        if (kept[0] != corner[0] || kept[1] != corner[1] || kept[2] != corner[2]) continue;
+        legX = legs.directions[size_t(k)][0];
+        legZ = legs.directions[size_t(k)][1];
+        return k;
+    }
+    return -1;
+}
+
+/**
+ * Pushes every corner between two points `offset` to the outer side of its turn
+ * (see findCorners). Legs are measured between the original corners; the leg into
+ * the first corner comes from `legs` when kept there, and is written back to it.
  */
 void offsetCorners(std::vector<StraightPathPoint>& corners, double offset, const std::vector<NodeRef>& path,
-                   const NavMesh& navMesh, const QueryFilter& filter, Scratch& scratch) {
+                   const NavMesh& navMesh, const QueryFilter& filter, Scratch& scratch, CornerLegs* legs) {
     if (corners.size() < 3) return;
+    const CornerLegs kept = legs ? *legs : CornerLegs{};
+    if (legs) legs->count = 0;
 
     // corners come in path order; a corner is a vertex of the portal into its nodeRef
     size_t pathIndex = 0;
@@ -91,6 +163,23 @@ void offsetCorners(std::vector<StraightPathPoint>& corners, double offset, const
         outX /= outLength;
         outZ /= outLength;
 
+        // the leg into the first corner starts behind the agent, not where the agent is
+        // (an agent walking wide of the corner can even be beside it)
+        const bool keptLeg = i == 1 && findKeptLeg(kept, corner, inX, inZ) >= 0;
+
+        // the outer side of the turn: the right of the way in for a left turn, where in x out < 0
+        const bool rightOuter = inX * outZ - inZ * outX < 0;
+        const double outerSign = rightOuter ? 1 : -1;
+
+        int32_t legIndex = -1;
+        if (legs && i <= 2) {
+            legIndex = legs->count++;
+            legs->corners[size_t(legIndex)] = corner;
+            legs->nodeRefs[size_t(legIndex)] = point.nodeRef;
+            legs->directions[size_t(legIndex)] = {inX, inZ};
+            legs->turns[size_t(legIndex)] = corner;
+        }
+
         // bisector pointing away from the inner side of the turn
         double directionX = inX - outX;
         double directionZ = inZ - outZ;
@@ -100,10 +189,10 @@ void offsetCorners(std::vector<StraightPathPoint>& corners, double offset, const
         directionZ /= directionLength;
 
         // both legs are `offset` away from the corner at offset / cos(turn / 2)
-        const double cosHalfTurn = std::sqrt(js::max(0, (1 + inX * outX + inZ * outZ) * 0.5));
-        double distance = offset / js::max(cosHalfTurn, SQRT1_2);
-
-        // stay in the middle of the free space on the outer side
+        double cosHalfTurn = js::max(std::sqrt(js::max(0, (1 + inX * outX + inZ * outZ) * 0.5)), SQRT1_2);
+        double distance = offset / cosHalfTurn;
+        // ... at most half the free space on the outer side, which a ray from just outside the corner measures
+        const double span = 2 * distance;
         const Vec3 probe{corner[0] + directionX * CORNER_PROBE_DIST, corner[1], corner[2] + directionZ * CORNER_PROBE_DIST};
 
         // the probe lies in one of the corridor polygons around the corner's
@@ -130,16 +219,54 @@ void offsetCorners(std::vector<StraightPathPoint>& corners, double offset, const
             startPosition = start.position;
         }
 
-        const Vec3 rayEnd{corner[0] + directionX * distance * 2, corner[1], corner[2] + directionZ * distance * 2};
+        const Vec3 rayEnd{corner[0] + directionX * span, corner[1], corner[2] + directionZ * span};
         const RaycastResult& ray = raycast(navMesh, startRef, startPosition, rayEnd, filter, scratch.raycast);
+        double squeeze = 1;
         if (ray.t < 1) {
             const double hitX = startPosition[0] + (rayEnd[0] - startPosition[0]) * ray.t;
             const double hitZ = startPosition[2] + (rayEnd[2] - startPosition[2]) * ray.t;
-            distance = js::min(distance, length2D(hitX - corner[0], hitZ - corner[2]) * 0.5);
+            squeeze = js::min(1, length2D(hitX - corner[0], hitZ - corner[2]) / span);
+        }
+        // ... and at most half the passage after the turn (the free space along the bisector can be a room
+        // the agent only comes from)
+        const double across = 2 * offset;
+        // (-z, x) is right of (x, z)
+        const Vec3 acrossEnd{corner[0] - outZ * outerSign * across, corner[1], corner[2] + outX * outerSign * across};
+        const RaycastResult& acrossRay = raycast(navMesh, startRef, startPosition, acrossEnd, filter, scratch.raycast);
+        if (acrossRay.t < 1) {
+            const double hitX = startPosition[0] + (acrossEnd[0] - startPosition[0]) * acrossRay.t;
+            const double hitZ = startPosition[2] + (acrossEnd[2] - startPosition[2]) * acrossRay.t;
+            squeeze = js::min(squeeze, length2D(hitX - corner[0], hitZ - corner[2]) / across);
+        }
+        const double push = offset * squeeze;
+        distance *= squeeze;
+
+        // Without a kept leg the agent is taken to walk `push` out from the leg into
+        // the corner: turning the leg by asin(push / length) to the outer side puts
+        // the turn point where the agent's own line meets the next leg's offset line.
+        // Kept, the leg holds that turn point while the agent walks.
+        if (i == 1 && !keptLeg) {
+            const double sine = js::min(1, push / inLength);
+            const double cosine = std::sqrt(1 - sine * sine);
+            // (-z, x) is right of (x, z)
+            const double legX = inX * cosine - inZ * sine * outerSign;
+            const double legZ = inZ * cosine + inX * sine * outerSign;
+            const double bisectorX = legX - outX;
+            const double bisectorZ = legZ - outZ;
+            const double bisectorLength = length2D(bisectorX, bisectorZ);
+            // a leg turned past the next one leaves no turn on that side: keep the leg from the agent
+            if ((legX * outZ - legZ * outX < 0) == rightOuter && bisectorLength >= EPSILON) {
+                directionX = bisectorX / bisectorLength;
+                directionZ = bisectorZ / bisectorLength;
+                cosHalfTurn = js::max(std::sqrt(js::max(0, (1 + legX * outX + legZ * outZ) * 0.5)), SQRT1_2);
+                distance = push / cosHalfTurn;
+                if (legIndex >= 0) legs->directions[size_t(legIndex)] = {legX, legZ};
+            }
         }
 
         point.position[0] = corner[0] + directionX * distance;
         point.position[2] = corner[2] + directionZ * distance;
+        if (legIndex >= 0) legs->turns[size_t(legIndex)] = point.position;
     }
 }
 
@@ -272,7 +399,7 @@ bool movePosition(PathCorridor& corridor, const Vec3& newPos, const NavMesh& nav
 }
 
 bool findCorners(const PathCorridor& corridor, const NavMesh& navMesh, int maxCorners, std::vector<StraightPathPoint>& outCorners,
-                 Scratch& scratch, double cornerOffset, const QueryFilter& filter) {
+                 Scratch& scratch, double cornerOffset, const QueryFilter& filter, CornerLegs* legs) {
     if (corridor.path.empty()) return false;
 
     // offsetting a corner needs the point after it, so one more point is requested
@@ -290,7 +417,8 @@ bool findCorners(const PathCorridor& corridor, const NavMesh& navMesh, int maxCo
 
     if (offset) {
         std::vector<StraightPathPoint>& path = scratch.straightPath.path;
-        offsetCorners(path, cornerOffset, corridor.path, navMesh, filter, scratch);
+        if (legs) restoreKeptCorners(path, *legs);
+        offsetCorners(path, cornerOffset, corridor.path, navMesh, filter, scratch, legs);
         if (maxCorners >= 0 && path.size() > size_t(maxCorners)) path.resize(size_t(maxCorners));
     }
 

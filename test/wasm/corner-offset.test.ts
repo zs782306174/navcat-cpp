@@ -69,10 +69,12 @@ describe.skipIf(!wasmAvailable)('AgentParams.cornerOffset', () => {
         expect(offset[2] - plain[2]).toBeGreaterThan(1.3);
         expect(offset[0]).toBeLessThan(plain[0]);
 
-        // wider than the 5.2 m gap: the corner sits on its centreline
+        // wider than the 5.2 m gap: the corner over the wall end sits on the gap's centreline (the wall end is
+        // rounded into two corners, the first one is on the centreline of the slanted leg between them)
         crowd.setAgentParams(id, { ...params, cornerOffset: 10 });
         crowd.update(navMesh, 1 / 30);
-        expect(Math.abs(firstCorner()[2] - 7)).toBeLessThan(0.3);
+        const overWall = crowd.getAgentCorners(id).find((corner) => Math.abs(corner.position[0]) < 0.5)!;
+        expect(Math.abs(overWall.position[2] - 7)).toBeLessThan(0.3);
 
         crowd.setAgentParams(id, { ...params, cornerOffset: 1.5 });
         for (let frame = 0; frame < 900 && !crowd.getAgent(id)!.targetReached; frame++) crowd.update(navMesh, 1 / 30);

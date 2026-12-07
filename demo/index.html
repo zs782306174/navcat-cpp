@@ -125,11 +125,13 @@ const settings = {
         optimizeVis: true,
         optimizeTopo: true,
         teamOffset: true,
+        liquid: true,
+        abreast: true,
         quality: 'low',
         avoidanceInterval: 6,
         spawnCount: 20,
     },
-    sim: { paused: false, speed: 1, showPaths: true, onlySelected: false },
+    sim: { paused: false, speed: 1, showPaths: true, onlySelected: false, flowField: false, showFlowField: true },
 };
 
 let cubes = [];
@@ -279,6 +281,11 @@ const paths = new THREE.LineSegments(pathGeometry, new THREE.LineBasicMaterial({
 paths.frustumCulled = false;
 scene.add(paths);
 
+/** one arrow per polygon, from its centre to where the flow field's route leaves it */
+const flowFieldLines = new THREE.LineSegments(new THREE.BufferGeometry(), new THREE.LineBasicMaterial({ vertexColors: true }));
+flowFieldLines.frustumCulled = false;
+scene.add(flowFieldLines);
+
 /* ------------------------------------------------------------- cubes */
 
 /** index of the cube being edited in the "Edit cube" mode, -1 for none */
@@ -425,6 +432,15 @@ const PRESETS = {
         for (let i = 0; i < 10; i++) list.push({ x: 8 + i * 0.8, y: 0, z: -10, w: 0.8, d: 4, h: 0.2 * (i + 1), rot: 0 });
         return list;
     },
+    // a room (x < -9) with a 4 m opening into a channel that runs east and turns north at x = 2..6, open beyond z = 12
+    Channel: () => [
+        { x: -8.5, y: 0, z: -11, w: 1, d: 18, h: 2.2, rot: 0 },
+        { x: -8.5, y: 0, z: 11, w: 1, d: 18, h: 2.2, rot: 0 },
+        { x: -3, y: 0, z: 2.5, w: 10, d: 1, h: 2.2, rot: 0 },
+        { x: -0.5, y: 0, z: -2.5, w: 15, d: 1, h: 2.2, rot: 0 },
+        { x: 1.5, y: 0, z: 7, w: 1, d: 10, h: 2.2, rot: 0 },
+        { x: 6.5, y: 0, z: 4.5, w: 1, d: 15, h: 2.2, rot: 0 },
+    ],
     Clear: () => [],
 };
 
@@ -434,6 +450,8 @@ let navMesh = null;
 let crowd = null;
 let lastBuildMs = 0;
 let lastPolyCount = 0;
+/** poly ref -> [x, y, z] centre of its vertices, for the flow field arrows */
+const polyCenters = new Map();
 
 const buildInputMesh = () => {
     const positions = [];
@@ -491,6 +509,7 @@ const hashColor = (index, saturation, lightness) =>
 const rebuildNavMeshVisual = () => {
     for (const child of navGroup.children) child.geometry.dispose();
     navGroup.clear();
+    polyCenters.clear();
     if (!navMesh) return;
 
     const triPositions = [];
@@ -522,11 +541,15 @@ const rebuildNavMeshVisual = () => {
             }
             const base = tile.polyVertBase[p];
             const count = tile.polyVertCount[p];
+            const center = [0, 0, 0];
             for (let j = 0; j < count; j++) {
                 const target = tile.polyNeis[base + j] === 0 ? boundary : inner;
                 vertex(p, j, target);
                 vertex(p, (j + 1) % count, target);
+                const index = tile.polyVerts[base + j] * 3;
+                for (let k = 0; k < 3; k++) center[k] += tile.vertices[index + k] / count;
             }
+            polyCenters.set(tile.polyRefs[p], center);
         }
     }
     lastPolyCount = polyCount;
@@ -552,7 +575,7 @@ const rebuildNavMeshVisual = () => {
 
 /* --------------------------------------------------------------- agents */
 
-/** { id, color, target: [x, y, z] | null, prev, heading, state, targetState, reached, cornerOffset } */
+/** { id, color, target: [x, y, z] | null, area, flowField, prev, heading, state, targetState, reached, cornerOffset } */
 let agents = [];
 const agentsById = new Map();
 let selectedId = -1;
@@ -578,6 +601,8 @@ const agentParams = (cornerOffset = 0) => {
     if (a.separation) updateFlags |= f.SEPARATION;
     if (a.optimizeVis) updateFlags |= f.OPTIMIZE_VIS;
     if (a.optimizeTopo) updateFlags |= f.OPTIMIZE_TOPO;
+    if (a.liquid) updateFlags |= f.LIQUID;
+    if (a.abreast) updateFlags |= f.ABREAST;
     return {
         radius: a.radius,
         height: a.height,
@@ -614,7 +639,19 @@ const updateTeamOffsets = (force = false) => {
 const createCrowd = () => nc.createCrowd(settings.agent.radius, { agentPlacementHalfExtents: [2, 4, 2] });
 
 const registerAgent = (id, target = null) => {
-    const record = { id, color: hashColor(agents.length * 3 + 1, 0.7, 0.6), target, prev: null, heading: 0, state: 1, targetState: 0, reached: false, cornerOffset: 0 };
+    const record = {
+        id,
+        color: hashColor(agents.length * 3 + 1, 0.7, 0.6),
+        target,
+        area: null,
+        flowField: false,
+        prev: null,
+        heading: 0,
+        state: 1,
+        targetState: 0,
+        reached: false,
+        cornerOffset: 0,
+    };
     agents.push(record);
     agentsById.set(id, record);
     return record;
@@ -645,6 +682,7 @@ const clearAgents = () => {
     agentsById.clear();
     selectedId = -1;
     rebuildMarkers();
+    flowFieldDirty = true;
 };
 
 const applyAgentParams = () => {
@@ -661,11 +699,41 @@ const setTarget = (point) => {
     }
     const selected = agentsById.get(selectedId);
     const targets = settings.sim.onlySelected && selected ? [selected] : agents;
+    const flowField = settings.sim.flowField;
     for (const record of targets) {
-        if (crowd.requestMoveTarget(record.id, nearest.ref, nearest.point)) record.target = nearest.point;
+        const requested = flowField
+            ? crowd.requestMoveFlowField(record.id, nearest.ref, nearest.point)
+            : crowd.requestMoveTarget(record.id, nearest.ref, nearest.point);
+        if (requested) {
+            record.target = nearest.point;
+            record.area = null;
+            record.flowField = flowField;
+        }
     }
     updateTeamOffsets();
     rebuildMarkers();
+    flowFieldDirty = true;
+    return true;
+};
+
+/**
+ * Moves the agents (or the selected one) into a rectangular area { center, halfWidth,
+ * halfDepth, angle }, which they fill from the far end; the ones that do not fit wait outside.
+ */
+const setTargetArea = (area) => {
+    if (!navMesh) return false;
+    const selected = agentsById.get(selectedId);
+    const targets = settings.sim.onlySelected && selected ? [selected] : agents;
+    const flowField = settings.sim.flowField;
+    for (const record of targets) {
+        if (!crowd.requestMoveArea(record.id, area, { flowField })) continue;
+        record.target = [...area.center];
+        record.area = area;
+        record.flowField = flowField;
+    }
+    updateTeamOffsets();
+    rebuildMarkers();
+    flowFieldDirty = true;
     return true;
 };
 
@@ -726,14 +794,29 @@ const rebuildNavMesh = () => {
         moved.color = record.color;
         moved.heading = record.heading;
         if (record === previousSelection) selectedId = id;
-        if (record.target) {
+        if (record.area) {
+            if (crowd.requestMoveArea(id, record.area, { flowField: record.flowField })) {
+                moved.target = [...record.area.center];
+                moved.area = record.area;
+                moved.flowField = record.flowField;
+            }
+        } else if (record.target) {
             const nearest = navMesh.findNearestPoly(record.target, [2, 4, 2]);
-            if (nearest && crowd.requestMoveTarget(id, nearest.ref, nearest.point)) moved.target = nearest.point;
+            const requested =
+                nearest &&
+                (record.flowField
+                    ? crowd.requestMoveFlowField(id, nearest.ref, nearest.point)
+                    : crowd.requestMoveTarget(id, nearest.ref, nearest.point));
+            if (requested) {
+                moved.target = nearest.point;
+                moved.flowField = record.flowField;
+            }
         }
     }
     updateTeamOffsets();
     rebuildNavMeshVisual();
     rebuildMarkers();
+    flowFieldDirty = true;
 };
 
 let rebuildTimer = 0;
@@ -853,6 +936,89 @@ const updatePaths = () => {
     pathGeometry.setDrawRange(0, segments.length / 3);
 };
 
+/** set when the drawn flow field may be out of date: a new target, nav mesh or selection */
+let flowFieldDirty = false;
+/** { agentId, polys, revision, bakeMs, arrows } of the drawn flow field, null when none is drawn */
+let flowFieldShown = null;
+const FLOW_ARROW_LIFT = 0.1;
+const FLOW_ARROW_HEAD = 0.35;
+const FLOW_ARROW_HEAD_ANGLE = THREE.MathUtils.degToRad(25);
+
+/** the selected agent when it follows a flow field, else the first agent that does */
+const flowFieldAgent = () => {
+    const selected = agentsById.get(selectedId);
+    return selected?.flowField ? selected : (agents.find((record) => record.flowField) ?? null);
+};
+
+/**
+ * Redraws the flow field arrows when flowFieldDirty is set: per polygon, an arrow
+ * from its centre to the portal the route leaves it through, coloured from yellow
+ * (next to the target) to blue (the highest cost).
+ */
+const updateFlowFieldVisual = () => {
+    flowFieldLines.visible = settings.sim.showFlowField;
+    if (!flowFieldDirty || !crowd) return;
+    const record = flowFieldAgent();
+    const field = record ? crowd.getAgentFlowField(record.id) : null;
+    // the field is baked by the first crowd.update after the request
+    if (field && field.revision === 0) return;
+    flowFieldDirty = false;
+
+    const positions = [];
+    const colors = [];
+    const color = new THREE.Color();
+    const cos = Math.cos(FLOW_ARROW_HEAD_ANGLE);
+    const sin = Math.sin(FLOW_ARROW_HEAD_ANGLE);
+    let arrows = 0;
+    if (field) {
+        const maxCost = Math.max(1e-6, field.costs[field.costs.length - 1] ?? 0);
+        for (let i = 0; i < field.polyRefs.length; i++) {
+            const center = polyCenters.get(field.polyRefs[i]);
+            if (!center) continue;
+            const tipX = field.exits[i * 3];
+            const tipY = field.exits[i * 3 + 1] + FLOW_ARROW_LIFT;
+            const tipZ = field.exits[i * 3 + 2];
+            const dx = tipX - center[0];
+            const dz = tipZ - center[2];
+            const length = Math.hypot(dx, dz);
+            if (length < 0.05) continue;
+            // the two strokes of the head point back along the shaft, turned by ±FLOW_ARROW_HEAD_ANGLE
+            const head = Math.min(FLOW_ARROW_HEAD, length * 0.4);
+            const backX = (-dx / length) * head;
+            const backZ = (-dz / length) * head;
+            positions.push(center[0], center[1] + FLOW_ARROW_LIFT, center[2], tipX, tipY, tipZ);
+            positions.push(tipX, tipY, tipZ, tipX + backX * cos - backZ * sin, tipY, tipZ + backX * sin + backZ * cos);
+            positions.push(tipX, tipY, tipZ, tipX + backX * cos + backZ * sin, tipY, tipZ - backX * sin + backZ * cos);
+            color.setHSL(0.13 + 0.5 * Math.min(1, field.costs[i] / maxCost), 0.9, 0.55);
+            for (let k = 0; k < 6; k++) colors.push(color.r, color.g, color.b);
+            arrows++;
+        }
+    }
+    flowFieldLines.geometry.dispose();
+    flowFieldLines.geometry = new THREE.BufferGeometry();
+    flowFieldLines.geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+    flowFieldLines.geometry.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+    flowFieldShown = field ? { agentId: record.id, polys: field.polyRefs.length, revision: field.revision, bakeMs: field.bakeMs, arrows } : null;
+};
+
+/** the corners of a target area at height y, in order around it */
+const areaCorners = (area, y) => {
+    const cos = Math.cos(area.angle);
+    const sin = Math.sin(area.angle);
+    // width along (cos, -sin), depth along (sin, cos), as an object rotated by angle about y
+    return [
+        [-1, -1],
+        [1, -1],
+        [1, 1],
+        [-1, 1],
+    ].map(([u, v]) => {
+        const x = u * area.halfWidth;
+        const z = v * area.halfDepth;
+        return new THREE.Vector3(area.center[0] + x * cos + z * sin, y, area.center[2] - x * sin + z * cos);
+    });
+};
+const areaOutlineMaterial = new THREE.LineBasicMaterial({ color: 0xffd166 });
+
 const rebuildMarkers = () => {
     for (const child of markerGroup.children) child.geometry?.dispose();
     markerGroup.clear();
@@ -862,6 +1028,11 @@ const rebuildMarkers = () => {
         const key = targetKey(record.target);
         if (seen.has(key)) continue;
         seen.add(key);
+        if (record.area) {
+            const outline = new THREE.LineLoop(new THREE.BufferGeometry().setFromPoints(areaCorners(record.area, record.area.center[1] + 0.08)), areaOutlineMaterial);
+            markerGroup.add(outline);
+            continue;
+        }
         const ring = new THREE.Mesh(
             new THREE.RingGeometry(0.35, 0.6, 32).rotateX(-Math.PI / 2),
             new THREE.MeshBasicMaterial({ color: 0xffd166, side: THREE.DoubleSide }),
@@ -873,11 +1044,50 @@ const rebuildMarkers = () => {
     }
 };
 
+/** the slots of the target areas, the taken ones bright; refreshed with the agent states */
+const areaSlotPoints = new THREE.Points(new THREE.BufferGeometry(), new THREE.PointsMaterial({ size: 0.22, vertexColors: true }));
+areaSlotPoints.frustumCulled = false;
+scene.add(areaSlotPoints);
+const freeSlotColor = new THREE.Color(0x6b7385);
+const takenSlotColor = new THREE.Color(0xffd166);
+/** { slots, taken, waiting } over the target areas, null without one */
+let areaStats = null;
+const updateAreaSlots = () => {
+    const positions = [];
+    const colors = [];
+    const drawn = new Set();
+    areaStats = null;
+    for (const record of agents) {
+        if (!record.area) continue;
+        const snapshot = crowd.getAgentArea(record.id);
+        if (!snapshot) continue;
+        areaStats ??= { slots: 0, taken: 0, waiting: 0 };
+        if (snapshot.phase === nc.AreaPhase.WAITING) areaStats.waiting++;
+        const key = targetKey(record.target);
+        if (drawn.has(key)) continue;
+        drawn.add(key);
+        for (let i = 0; i < snapshot.owners.length; i++) {
+            positions.push(snapshot.slots[i * 3], snapshot.slots[i * 3 + 1] + 0.06, snapshot.slots[i * 3 + 2]);
+            const color = snapshot.owners[i] >= 0 ? takenSlotColor : freeSlotColor;
+            colors.push(color.r, color.g, color.b);
+            areaStats.slots++;
+            if (snapshot.owners[i] >= 0) areaStats.taken++;
+        }
+    }
+    areaSlotPoints.geometry.dispose();
+    areaSlotPoints.geometry = new THREE.BufferGeometry();
+    areaSlotPoints.geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+    areaSlotPoints.geometry.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+};
+
 /** refreshes per-agent state from snapshots; a few times per second is enough for colours and stats */
 const stateCounts = { walking: 0, arrived: 0, waiting: 0, idle: 0, invalid: 0 };
+/** the largest team still walking: its spread across its mean walking direction, null when no team walks */
+let teamWidth = null;
 const refreshAgentStates = () => {
     for (const key of Object.keys(stateCounts)) stateCounts[key] = 0;
     const T = nc.AgentTargetState;
+    const teams = new Map();
     for (const record of agents) {
         const snapshot = crowd.getAgent(record.id);
         if (!snapshot) continue;
@@ -889,7 +1099,25 @@ const refreshAgentStates = () => {
         else if (snapshot.targetState === T.VALID || snapshot.targetState === T.VELOCITY) stateCounts.walking++;
         else if (snapshot.targetState === T.NONE || snapshot.targetState === T.FAILED) stateCounts.idle++;
         else stateCounts.waiting++;
+        if (record.target && snapshot.targetState === T.VALID && !snapshot.targetReached) {
+            const key = targetKey(record.target);
+            if (!teams.has(key)) teams.set(key, []);
+            teams.get(key).push(snapshot);
+        }
     }
+    teamWidth = null;
+    const team = [...teams.values()].sort((a, b) => b.length - a.length)[0];
+    if (team && team.length > 1) {
+        const directionX = team.reduce((sum, s) => sum + s.velocity[0], 0);
+        const directionZ = team.reduce((sum, s) => sum + s.velocity[2], 0);
+        const length = Math.hypot(directionX, directionZ);
+        if (length > 1e-3) {
+            // right of the walking direction (x, z) is (-z, x)
+            const across = team.map((s) => (-s.position[0] * directionZ + s.position[2] * directionX) / length);
+            teamWidth = { width: Math.max(...across) - Math.min(...across), count: team.length };
+        }
+    }
+    updateAreaSlots();
     const info = document.getElementById('selection');
     const selected = selectedId >= 0 ? crowd.getAgent(selectedId) : null;
     if (!selected) {
@@ -898,6 +1126,8 @@ const refreshAgentStates = () => {
     }
     const stateName = Object.keys(nc.AgentState).find((key) => nc.AgentState[key] === selected.state);
     const targetName = Object.keys(nc.AgentTargetState).find((key) => nc.AgentTargetState[key] === selected.targetState);
+    const selectedArea = crowd.getAgentArea(selectedId);
+    const areaName = selectedArea && Object.keys(nc.AreaPhase).find((key) => nc.AreaPhase[key] === selectedArea.phase);
     const speed = Math.hypot(selected.velocity[0], selected.velocity[2]);
     info.textContent = [
         `id            ${selected.id}`,
@@ -905,8 +1135,10 @@ const refreshAgentStates = () => {
         `targetState   ${targetName}`,
         `targetReached ${selected.targetReached ? 'yes' : 'no'}${selected.targetPathIsPartial ? ' (partial path)' : ''}`,
         `speed         ${speed.toFixed(2)} / ${selected.maxSpeed.toFixed(2)}`,
+        `route         ${agentsById.get(selectedId)?.flowField ? 'flow field' : 'A* search'}`,
         `corridor len  ${crowd.getAgentPath(selectedId).length}`,
         `turn offset   ${(agentsById.get(selectedId)?.cornerOffset ?? 0).toFixed(2)} m`,
+        `area          ${selectedArea ? `${areaName}${selectedArea.slot >= 0 ? `, slot ${selectedArea.slot}` : ''}` : 'none'}`,
         `neighbours    ${crowd.getAgentNeighbors(selectedId).length}`,
         `position      ${selected.position.map((value) => value.toFixed(2)).join(', ')}`,
     ].join('\n');
@@ -1020,6 +1252,62 @@ const showGhost = (cube) => {
 const cubeLabel = (cube) => `width ${cube.w.toFixed(2)}  depth ${cube.d.toFixed(2)}  height ${cube.h.toFixed(2)}  rotation ${cube.rot}°`;
 const editHint = () => `Cube #${editIndex}: ${cubeLabel(cubes[editIndex])}. Drag to move, use the sliders on the right to resize, Delete removes it, click the ground to deselect.`;
 
+/** a target area's slots are this many agent radii apart, in packed rows (as the crowd lays them out) */
+const AREA_SLOT_SPACING = 2.1;
+
+/**
+ * The half depth an area of this half width needs to hold `count` agents. The
+ * crowd packs the slots in rows across the width axis, sqrt(3) / 2 slot spacings
+ * apart; each row runs along the depth, inside a border of one radius (every
+ * other row is shifted by half a spacing and can hold one slot fewer).
+ */
+const fittingHalfDepth = (halfWidth, count) => {
+    const radius = settings.agent.radius;
+    const spacing = radius * AREA_SLOT_SPACING;
+    const rows = Math.floor((2 * Math.max(0, halfWidth - radius)) / ((spacing * Math.sqrt(3)) / 2)) + 1;
+    // the slots each row needs, every other row holding one fewer when full
+    const perRow = Math.ceil(count / rows + 0.5);
+    return radius + ((perRow - 1) * spacing) / 2 + 0.01;
+};
+
+/**
+ * The target area dragged out from its centre `start` to `end`: the drag is the
+ * half axis across the area (its half width and its facing), `halfDepth` the other.
+ */
+const areaFromDrag = (start, end, halfDepth) => {
+    const dx = end.x - start.x;
+    const dz = end.z - start.z;
+    // the width axis of an area rotated by angle about y is (cos angle, -sin angle)
+    return { center: [start.x, start.y, start.z], halfWidth: Math.hypot(dx, dz), halfDepth, angle: Math.atan2(-dz, dx) };
+};
+
+/** the agents a target area is drawn for: the selected one, or all of them */
+const areaTeamSize = () => (settings.sim.onlySelected && agentsById.has(selectedId) ? 1 : agents.length);
+
+/** the area being drawn: its outline and the dragged half axis */
+const areaGhost = new THREE.LineSegments(new THREE.BufferGeometry(), new THREE.LineBasicMaterial({ color: 0x4da3ff }));
+areaGhost.visible = false;
+scene.add(areaGhost);
+const showAreaGhost = (area, end, fitted) => {
+    const y = area.center[1] + 0.1;
+    const corners = areaCorners(area, y);
+    const points = corners.flatMap((corner, i) => [corner, corners[(i + 1) % 4]]);
+    points.push(new THREE.Vector3(area.center[0], y, area.center[2]), new THREE.Vector3(end.x, y, end.z));
+    areaGhost.geometry.dispose();
+    areaGhost.geometry = new THREE.BufferGeometry().setFromPoints(points);
+    areaGhost.visible = true;
+    hint.textContent = `Release to send the agents into this ${(area.halfWidth * 2).toFixed(1)} × ${(area.halfDepth * 2).toFixed(1)} m area: the drag sets its width and facing, the wheel its depth${fitted ? ` (now fitting ${areaTeamSize()} agents)` : ''}`;
+};
+/** dragging the target area with this gesture: the half width and facing follow the pointer, the half depth fits the team until the wheel sets it */
+const updateAreaGesture = () => {
+    const halfWidth = Math.hypot(gesture.end.x - gesture.start.x, gesture.end.z - gesture.start.z);
+    const fitted = gesture.halfDepth === null;
+    gesture.area = areaFromDrag(gesture.start, gesture.end, fitted ? fittingHalfDepth(halfWidth, areaTeamSize()) : gesture.halfDepth);
+    showAreaGhost(gesture.area, gesture.end, fitted);
+};
+/** smaller drags are taken as a click */
+const MIN_AREA_HALF_SIZE = 0.4;
+
 /** selects a cube for editing and loads its size into the width/depth/height/rotation sliders */
 let editHistoryPushed = false;
 const selectCube = (index) => {
@@ -1075,6 +1363,9 @@ renderer.domElement.addEventListener(
             const start = pointOnPlane(event, cube.y);
             if (!start) return;
             gesture = { kind: 'move', index, offsetX: cube.x - start.x, offsetZ: cube.z - start.z, moved: false };
+        } else if (settings.mode === 'target' && event.shiftKey) {
+            // Shift+drag draws a target area out from its centre, on the plane of the point it starts at
+            gesture = { kind: 'area', start: hit.point.clone(), end: null, area: null, halfDepth: null };
         } else {
             return;
         }
@@ -1093,6 +1384,15 @@ renderer.domElement.addEventListener('pointermove', (event) => {
             gesture.dragging = true;
             showGhost(boxFromDrag(gesture.start, end, gesture.baseY));
             hint.textContent = `Release to place: ${cubeLabel(ghostCube)}`;
+        }
+        return;
+    }
+
+    if (gesture?.kind === 'area') {
+        const end = pointOnPlane(event, gesture.start.y);
+        if (dragged && end) {
+            gesture.end = end;
+            updateAreaGesture();
         }
         return;
     }
@@ -1129,6 +1429,13 @@ const endGesture = (event) => {
         const cube = finished.dragging ? ghostCube : finished.clickCube;
         if (cube) editCubes(() => cubes.push(cube));
         setMode('place');
+    } else if (finished.kind === 'area') {
+        areaGhost.visible = false;
+        setMode('target');
+        const area = finished.area;
+        // a Shift+click without a drag sets a point target
+        if (area && area.halfWidth >= MIN_AREA_HALF_SIZE && area.halfDepth >= MIN_AREA_HALF_SIZE) setTargetArea(area);
+        else setTarget(finished.start.toArray());
     } else if (finished.moved) {
         syncCubeMeshes();
         hint.textContent = editHint();
@@ -1154,10 +1461,25 @@ renderer.domElement.addEventListener('pointercancel', (event) => {
     pointerDown = null;
 });
 
+// while a target area is being drawn the wheel sets its depth (capture phase: OrbitControls would zoom)
+renderer.domElement.addEventListener(
+    'wheel',
+    (event) => {
+        if (gesture?.kind !== 'area' || !gesture.area) return;
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        const step = event.deltaY < 0 ? 1.1 : 1 / 1.1;
+        gesture.halfDepth = THREE.MathUtils.clamp(gesture.area.halfDepth * step, settings.agent.radius, half());
+        updateAreaGesture();
+    },
+    { capture: true, passive: false },
+);
+
 const handleClick = (event) => {
     if (!navMesh) return;
     if (settings.mode === 'select') {
         selectedId = pickAgent(event);
+        flowFieldDirty = true;
         refreshAgentStates();
         return;
     }
@@ -1195,7 +1517,7 @@ const handleClick = (event) => {
 /* --------------------------------------------------------------- UI */
 
 const MODES = [
-    ['target', 'Set target', '1', 'Left-click the ground or a cube top to set the target; with "Control selected agent only" checked, only the selected agent moves. Drag to orbit, right-drag to pan, wheel to zoom.'],
+    ['target', 'Set target', '1', 'Left-click the ground or a cube top to set the target. Shift+drag from the centre of a target area instead: the drag sets its width and facing, the wheel its depth (it starts out fitting the team). The agents fill it in rows across the drag, from the edge across it that is further from them; the ones that do not fit wait outside. With "Control selected agent only" checked, only the selected agent moves. Drag to orbit, right-drag to pan, wheel to zoom.'],
     ['agent', 'Add agent', '2', 'Left-click to add one agent, Shift+left-click to add a 3×3 group.'],
     ['place', 'Place cube', '3', 'Left-click to place a cube, or hold the left button and drag to draw a rectangular cube (drag along one direction only to draw a wall). Click a cube top to stack on it. R rotates by 15°, Ctrl+Z undoes. In this mode right-drag orbits and middle-drag pans.'],
     ['edit', 'Edit cube', '4', 'Left-click a cube to select it, drag to move it, use the Width/Depth/Height/Rotation sliders on the right to resize, Delete removes it, click the ground to deselect.'],
@@ -1377,6 +1699,22 @@ const buttons = (parent, list) => {
     checkbox(agent, 'Separation SEPARATION', settings.agent, 'separation', applyAgentParams);
     checkbox(agent, 'Visibility optimization OPTIMIZE_VIS', settings.agent, 'optimizeVis', applyAgentParams);
     checkbox(agent, 'Topology optimization OPTIMIZE_TOPO', settings.agent, 'optimizeTopo', applyAgentParams);
+    checkbox(agent, 'Liquid flow-field teams LIQUID', settings.agent, 'liquid', applyAgentParams);
+    checkbox(agent, 'Keep abreast ABREAST', settings.agent, 'abreast', applyAgentParams);
+    agent.append(
+        element(
+            'div',
+            'note',
+            'Keep abreast: an agent ahead of its team’s front line slows down until the line is level with it, so a pointed front flattens and in a turn the inner side waits for the outer one; the team stops waiting once its first agent arrives.',
+        ),
+    );
+    agent.append(
+        element(
+            'div',
+            'note',
+            'Liquid (flow-field teams only, see "Follow a flow field"): the agents of a team do not make room for each other but pack until they touch, re-plan every update and do not cut corners, so the team pours through passages instead of jamming in front of them. The "Channel" map preset shows it.',
+        ),
+    );
     checkbox(agent, 'Wide turns: offset by half the team width (cornerOffset)', settings.agent, 'teamOffset', applyAgentParams);
     agent.append(
         element('div', 'note', `Team = the agents walking to the same target, width ≈ √count × ${TEAM_SPACING} × radius. Passages narrower than the team are walked on their centreline.`),
@@ -1422,6 +1760,15 @@ const buttons = (parent, list) => {
     slider(sim, 'Time scale', settings.sim, 'speed', 0.25, 4, 0.25, null, '×');
     checkbox(sim, 'Show paths', settings.sim, 'showPaths');
     checkbox(sim, 'Control selected agent only', settings.sim, 'onlySelected');
+    checkbox(sim, 'Follow a flow field (requestMoveFlowField)', settings.sim, 'flowField');
+    checkbox(sim, 'Show flow field', settings.sim, 'showFlowField');
+    sim.append(
+        element(
+            'div',
+            'note',
+            'With "Follow a flow field" checked, the next target is baked once into a flow field (the cheapest route from every polygon) and the agents follow it instead of each searching a path. The arrows show the field of the selected agent, or of the first agent following one; yellow is next to the target, blue the furthest.',
+        ),
+    );
 
     const selection = section('Selected agent');
     selection.append(Object.assign(element('div'), { id: 'selection' }));
@@ -1450,6 +1797,7 @@ window.addEventListener('keydown', (event) => {
         event.preventDefault();
     } else if (event.key === 'Escape') {
         selectedId = -1;
+        flowFieldDirty = true;
         if (settings.mode === 'edit') setMode('edit');
     }
 });
@@ -1496,6 +1844,7 @@ const frame = (now) => {
     updateAgentVisuals(simulated);
     if (frameCount % 10 === 0 && crowd) refreshAgentStates();
     updatePaths();
+    updateFlowFieldVisual();
     controls.update();
     renderer.render(scene, camera);
 
@@ -1509,7 +1858,10 @@ const frame = (now) => {
             `FPS            ${fps.toFixed(0)}`,
             `crowd.update   ${updateMs.toFixed(2)} ms per call, ${callsPerFrame.toFixed(1)} calls per frame${settings.sim.paused ? '  (paused)' : ''}`,
             `agents         ${agentCount}  walking ${stateCounts.walking}  arrived ${stateCounts.arrived}  waiting ${stateCounts.waiting}  idle ${stateCounts.idle}  invalid ${stateCounts.invalid}`,
+            `team width     ${teamWidth ? `${teamWidth.width.toFixed(2)} m across the walking direction (${teamWidth.count} walking)` : '-'}`,
+            `target area    ${areaStats ? `${areaStats.taken}/${areaStats.slots} slots taken, ${areaStats.waiting} waiting outside` : '-'}`,
             `nav mesh       ${lastPolyCount} polys  ${navMesh?.tileCount ?? 0} tiles  built in ${lastBuildMs.toFixed(1)} ms${navMeshDirty ? '  (stale, press G to generate)' : ''}`,
+            `flow field     ${flowFieldShown ? `${flowFieldShown.polys} polys reachable, baked in ${flowFieldShown.bakeMs.toFixed(2)} ms, ${crowd.flowFieldCount} in use` : 'none (agents search A* paths)'}`,
             `cubes          ${cubeGroup.children.length}${cubes.length > cubeGroup.children.length ? ` (${cubes.length - cubeGroup.children.length} more outside the map)` : ''}  map ${settings.world.size} m`,
         ].join('\n');
         statsTime = now;
@@ -1563,13 +1915,26 @@ window.demo = {
         return cubes;
     },
     loadPreset: (name) => editCubes(() => (cubes = PRESETS[name]())),
+    /** a target area centred on (x, z); angle in degrees */
+    setTargetArea: (x, z, halfWidth, halfDepth, angle = 0) =>
+        setTargetArea({ center: [x, 0, z], halfWidth, halfDepth, angle: THREE.MathUtils.degToRad(angle) }),
+    /** the half depth Shift+drag starts a target area of this half width with, to fit `count` agents */
+    fittingHalfDepth,
+    /** { slots, taken, waiting } over the target areas, as of the last state refresh, null without one */
+    get areaStats() {
+        return areaStats;
+    },
     setWorldSize: (size) => {
         settings.world.size = size;
         for (const refresh of controlsByKey) refresh();
         onWorldSizeChanged();
     },
     get stats() {
-        return { agents: agentCount, ...stateCounts, polys: lastPolyCount, buildMs: lastBuildMs, cubes: cubes.length, updateMs };
+        return { agents: agentCount, ...stateCounts, polys: lastPolyCount, buildMs: lastBuildMs, cubes: cubes.length, updateMs, teamWidth };
+    },
+    /** the drawn flow field ({ agentId, polys, revision, bakeMs, arrows }) and the fields in use, or null */
+    get flowField() {
+        return flowFieldShown && { ...flowFieldShown, inUse: crowd.flowFieldCount };
     },
 };
 </script>

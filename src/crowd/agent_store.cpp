@@ -55,6 +55,8 @@ void resizeAgentArrays(AgentStore& store, int32_t capacity) {
     store.avoidanceUpdateInterval.resize(n, 1.0);
     store.avoidanceUpdateTick.resize(n, 0.0);
     store.finalGoal.resize(n, 0);
+    store.flowField.resize(n, -1);
+    store.area.resize(n, -1);
     store.planning.resize(n, 1);
     store.walkingSlots.resize(n, 0);
     store.avoidanceSlots.resize(n, 0);
@@ -208,6 +210,8 @@ int32_t registerAgent(AgentStore& store, int32_t id, const Vec3& position, const
     // of N each frame solves 1/N of the agents instead of all of them every Nth frame
     store.avoidanceUpdateTick[s] = id;
     store.finalGoal[s] = 0;
+    store.flowField[s] = -1;
+    store.area[s] = -1;
     store.planning[s] = 1;
     // the slot may have been freed by an unregister, which keeps its neighbour count
     store.neighborCounts[s] = 0;
@@ -264,6 +268,8 @@ void copySlot(AgentStore& store, int32_t to, int32_t from) {
     store.avoidanceUpdateInterval[t] = store.avoidanceUpdateInterval[f];
     store.avoidanceUpdateTick[t] = store.avoidanceUpdateTick[f];
     store.finalGoal[t] = store.finalGoal[f];
+    store.flowField[t] = store.flowField[f];
+    store.area[t] = store.area[f];
 }
 
 bool unregisterAgent(AgentStore& store, std::vector<AgentData>& agents, int32_t id) {

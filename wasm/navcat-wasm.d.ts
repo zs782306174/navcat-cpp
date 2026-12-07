@@ -215,6 +215,52 @@ export interface StraightPathPoint {
     ref: NodeRef | null;
 }
 
+/**
+ * A rotated rectangle on the ground: halfWidth along (cos angle, 0, -sin angle) and halfDepth along
+ * (sin angle, 0, cos angle) from the center, the local x and z axes of a three.js object with rotation.y = angle.
+ */
+export interface TargetArea {
+    center: Vec3;
+    halfWidth: number;
+    halfDepth: number;
+    /** radians about y @default 0 */
+    angle?: number;
+}
+
+/** The area an agent moves into, see Crowd.requestMoveArea. */
+export interface AreaSnapshot {
+    center: [number, number, number];
+    halfWidth: number;
+    halfDepth: number;
+    angle: number;
+    /** AreaPhase */
+    phase: number;
+    /** the agent's slot (index into the slots), -1 for none */
+    slot: number;
+    /** xyz per slot, far row first; empty until the first agent arrives */
+    slots: Float64Array;
+    /** per slot: the id of the agent that claimed it, -1 while free */
+    owners: Int32Array;
+}
+
+/** The flow field an agent follows, see Crowd.requestMoveFlowField. */
+export interface FlowFieldSnapshot {
+    targetRef: NodeRef;
+    targetPosition: [number, number, number];
+    /** bumped by every bake; 0 (and no polygons) until the next crowd.update bakes the field */
+    revision: number;
+    /** duration of the last bake in milliseconds */
+    bakeMs: number;
+    /** the polygons that can reach the target, the target polygon first, in order of increasing cost */
+    polyRefs: Float64Array;
+    /** cost from the polygon's exit to the target, in QueryFilter costs (distance unless area costs are set) */
+    costs: Float64Array;
+    /** the next polygon towards the target, -1 at the target polygon */
+    nextRefs: Float64Array;
+    /** xyz per polygon: where the route leaves it, the midpoint of the portal to the next polygon (the target position at the target polygon) */
+    exits: Float64Array;
+}
+
 export interface CrowdUpdateProfile {
     frameCount: number;
     /** indexed by CrowdUpdateStage */
@@ -251,6 +297,29 @@ export interface Crowd {
     setAgentPosition(id: number, position: Vec3): boolean;
     removeAgent(id: number): boolean;
     requestMoveTarget(id: number, targetRef: NodeRef, targetPosition: Vec3): boolean;
+    /**
+     * Like requestMoveTarget, but the agent follows a flow field instead of searching its own path.
+     * Agents requesting the same target with the same query filter share one field, baked by the
+     * next update (one Dijkstra search over the whole nav mesh) and baked again when the nav mesh
+     * revision changes. The agent's corridor is the field's route from its polygon, taken again
+     * whenever it enters another polygon. OPTIMIZE_VIS and OPTIMIZE_TOPO do not apply. targetState
+     * becomes FAILED when the agent's polygon cannot reach the target. Any other move request
+     * releases the field.
+     */
+    requestMoveFlowField(id: number, targetRef: NodeRef, targetPosition: Vec3): boolean;
+    /**
+     * Moves the agent into a rectangular area, which the agents that request the same area (and query
+     * filter) fill like a liquid fills a container. The agent walks to the area's center, along a flow
+     * field with `flowField` (as requestMoveFlowField) or its own path otherwise. On reaching the area
+     * (grown by 2 * maxAgentRadius) it claims a slot: slots are packed rows 2.1 * maxAgentRadius apart
+     * across the width axis (each row runs along the depth), starting at the one of the two edges across
+     * the width axis further from where the first agent came in, and an agent takes the deepest free
+     * one (nearest to it in its row), so the first to arrive go furthest in. It then walks to its slot, stops, and walks
+     * back when pushed off it. With every slot taken it stops outside the area (agents walking into the
+     * waiting ones wait too) and moves in when a slot is free. Only walkable slots reachable from the
+     * center are used; a nav mesh change builds them again. Any other move request releases the slot.
+     */
+    requestMoveArea(id: number, area: TargetArea, options?: { flowField?: boolean }): boolean;
     requestMoveVelocity(id: number, velocity: Vec3): boolean;
     resetMoveTarget(id: number): boolean;
     update(navMesh: NavMesh, deltaTime: number): void;
@@ -263,6 +332,12 @@ export interface Crowd {
     getAgentCorners(id: number): StraightPathPoint[];
     /** the nearest maxObstacleAvoidanceNeighbors agents (dist is squared), as of the agent's last planning update */
     getAgentNeighbors(id: number): { agentId: number; dist: number }[];
+    /** the flow field the agent follows, null when it follows none */
+    getAgentFlowField(id: number): FlowFieldSnapshot | null;
+    /** flow fields followed by at least one agent */
+    readonly flowFieldCount: number;
+    /** the area the agent moves into, with its slots, null without an area target */
+    getAgentArea(id: number): AreaSnapshot | null;
     /**
      * Writes xyz per agent into `out` (grown if too small) in dense slot order and
      * the matching ids into `outIds` when given. Returns the agent count.
@@ -292,6 +367,24 @@ export interface NavcatWasm {
         readonly SEPARATION: 4;
         readonly OPTIMIZE_VIS: 8;
         readonly OPTIMIZE_TOPO: 16;
+        /**
+         * For a team that should pour through passages like a liquid; applies to agents that follow a
+         * flow field (requestMoveFlowField) or move into an area (requestMoveArea) only. Agents of one
+         * flow field or area do not avoid each other but pack until they touch (collisions keep them
+         * apart; they still avoid walls and other agents), plan every update
+         * (obstacleAvoidanceUpdateInterval does not apply) and do not anticipate turns.
+         */
+        readonly LIQUID: 32;
+        /**
+         * Keeps a team (the agents walking to one target) abreast: an agent ahead of its team's front
+         * line slows down, to a quarter of its speed at most, until the line is level with it. The
+         * team's way is the mean way of its front part (the agents within 3 m of its leader); across it
+         * the front part is cut into bands 2.5 maxAgentRadius wide, and the line is the furthest back of
+         * the bands' leaders. So a pointed front flattens and in a turn the inner side waits for the
+         * outer one. Agents behind a waiting teammate keep their distance to it instead of pushing; the
+         * team stops keeping abreast once its first agent arrives.
+         */
+        readonly ABREAST: 64;
     };
     readonly CrowdUpdateStage: {
         readonly PATH_VALIDITY: 0;
@@ -311,6 +404,8 @@ export interface NavcatWasm {
         readonly COUNT: 14;
     };
     readonly StraightPathPointFlags: { readonly START: 0; readonly END: 1; readonly OFFMESH: 2 };
+    /** AreaSnapshot.phase: requested, walking to the area, has a slot, waiting outside a full area */
+    readonly AreaPhase: { readonly REQUESTED: 0; readonly APPROACHING: 1; readonly SLOT: 2; readonly WAITING: 3 };
     readonly DEFAULT_OBSTACLE_AVOIDANCE_PARAMS: Readonly<ObstacleAvoidanceParams>;
     readonly INVALID_NODE_REF: -1;
 

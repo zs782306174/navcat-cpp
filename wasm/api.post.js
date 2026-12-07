@@ -10,6 +10,10 @@
     const AGENT_PARAMS_LENGTH = 20;
     const AGENT_SNAPSHOT_LENGTH = 31;
     const CROWD_CONFIG_LENGTH = 9;
+    const FLOW_FIELD_HEADER_LENGTH = 6;
+    const FLOW_FIELD_POLY_LENGTH = 6;
+    const AREA_LENGTH = 6;
+    const AGENT_AREA_HEADER_LENGTH = 8;
     const STAGE_COUNT = 14;
     const PROFILE_LENGTH = 1 + STAGE_COUNT * 3 + 12;
     const TILE_HEADER_LENGTH = 14;
@@ -30,6 +34,8 @@
         SEPARATION: 4,
         OPTIMIZE_VIS: 8,
         OPTIMIZE_TOPO: 16,
+        LIQUID: 32,
+        ABREAST: 64,
     });
     const CrowdUpdateStage = Object.freeze({
         PATH_VALIDITY: 0,
@@ -49,6 +55,7 @@
         COUNT: 14,
     });
     const StraightPathPointFlags = Object.freeze({ START: 0, END: 1, OFFMESH: 2 });
+    const AreaPhase = Object.freeze({ REQUESTED: 0, APPROACHING: 1, SLOT: 2, WAITING: 3 });
     const DEFAULT_OBSTACLE_AVOIDANCE_PARAMS = Object.freeze({
         velBias: 0.4,
         weightDesVel: 2.0,
@@ -573,6 +580,45 @@
             return _navcat_crowd_request_move_target(this._ptr, id, targetRef, input) !== 0;
         }
 
+        requestMoveFlowField(id, targetRef, targetPosition) {
+            assertAlive(this, 'Crowd');
+            checkVec3(targetPosition, 'targetPosition');
+            const input = scratchIn();
+            writeF64(input, targetPosition, 3);
+            return _navcat_crowd_request_move_flow_field(this._ptr, id, targetRef, input) !== 0;
+        }
+
+        get flowFieldCount() {
+            assertAlive(this, 'Crowd');
+            return _navcat_crowd_flow_field_count(this._ptr);
+        }
+
+        requestMoveArea(id, area, options = {}) {
+            assertAlive(this, 'Crowd');
+            checkVec3(area.center, 'area.center');
+            const input = scratchIn();
+            writeF64(input, [area.center[0], area.center[1], area.center[2], area.halfWidth, area.halfDepth, area.angle ?? 0], AREA_LENGTH);
+            return _navcat_crowd_request_move_area(this._ptr, id, input, options.flowField ? 1 : 0) !== 0;
+        }
+
+        getAgentArea(id) {
+            assertAlive(this, 'Crowd');
+            const out = scratchOut();
+            const count = _navcat_crowd_agent_area(this._ptr, id, out);
+            if (count < 0) return null;
+            const h = HEAPF64.slice(out >> 3, (out >> 3) + AGENT_AREA_HEADER_LENGTH);
+            return {
+                center: [h[0], h[1], h[2]],
+                halfWidth: h[3],
+                halfDepth: h[4],
+                angle: h[5],
+                phase: h[6],
+                slot: h[7],
+                slots: resultF64(count * 3),
+                owners: resultI32(count),
+            };
+        }
+
         requestMoveVelocity(id, velocity) {
             assertAlive(this, 'Crowd');
             checkVec3(velocity, 'velocity');
@@ -655,6 +701,38 @@
             const neighbors = [];
             for (let i = 0; i < count; i++) neighbors.push({ agentId: data[i * 2], dist: data[i * 2 + 1] });
             return neighbors;
+        }
+
+        getAgentFlowField(id) {
+            assertAlive(this, 'Crowd');
+            const out = scratchOut();
+            const count = _navcat_crowd_agent_flow_field(this._ptr, id, out);
+            if (count < 0) return null;
+            const h = HEAPF64.slice(out >> 3, (out >> 3) + FLOW_FIELD_HEADER_LENGTH);
+            const data = resultF64(count * FLOW_FIELD_POLY_LENGTH);
+            const polyRefs = new Float64Array(count);
+            const costs = new Float64Array(count);
+            const nextRefs = new Float64Array(count);
+            const exits = new Float64Array(count * 3);
+            for (let i = 0; i < count; i++) {
+                const o = i * FLOW_FIELD_POLY_LENGTH;
+                polyRefs[i] = data[o];
+                costs[i] = data[o + 1];
+                nextRefs[i] = data[o + 2];
+                exits[i * 3] = data[o + 3];
+                exits[i * 3 + 1] = data[o + 4];
+                exits[i * 3 + 2] = data[o + 5];
+            }
+            return {
+                targetRef: h[0],
+                targetPosition: [h[1], h[2], h[3]],
+                revision: h[4],
+                bakeMs: h[5],
+                polyRefs,
+                costs,
+                nextRefs,
+                exits,
+            };
         }
 
         copyPositions(out, outIds) {
@@ -750,6 +828,7 @@
         CrowdUpdateFlags,
         CrowdUpdateStage,
         StraightPathPointFlags,
+        AreaPhase,
         DEFAULT_OBSTACLE_AVOIDANCE_PARAMS,
         INVALID_NODE_REF: -1,
         defaultQueryFilter,

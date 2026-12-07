@@ -429,6 +429,46 @@ EMSCRIPTEN_KEEPALIVE int navcat_crowd_request_move_target(Crowd* crowd, int id, 
     return crowd->requestMoveTarget(id, refFromJs(targetRef), vec3At(position)) ? 1 : 0;
 }
 
+EMSCRIPTEN_KEEPALIVE int navcat_crowd_request_move_flow_field(Crowd* crowd, int id, double targetRef, const double* position) {
+    return crowd->requestMoveFlowField(id, refFromJs(targetRef), vec3At(position)) ? 1 : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE int navcat_crowd_flow_field_count(const Crowd* crowd) { return crowd->flowFieldCount(); }
+
+/** area (6 doubles): center xyz, halfWidth, halfDepth, angle */
+EMSCRIPTEN_KEEPALIVE int navcat_crowd_request_move_area(Crowd* crowd, int id, const double* area, int flowField) {
+    TargetArea target;
+    target.center = vec3At(area);
+    target.halfWidth = area[3];
+    target.halfDepth = area[4];
+    target.angle = area[5];
+    return crowd->requestMoveArea(id, target, flowField != 0) ? 1 : 0;
+}
+
+/**
+ * out (8 doubles): center xyz, halfWidth, halfDepth, angle, phase (crowd::AreaPhase),
+ * slot (-1 for none).
+ * result_f64: xyz per slot (none until the first agent arrives), result_i32: the
+ * agent id per slot, -1 while free.
+ * Returns the slot count, -1 when the agent has no area target.
+ */
+EMSCRIPTEN_KEEPALIVE int navcat_crowd_agent_area(const Crowd* crowd, int id, double* out) {
+    int32_t phase = 0;
+    int32_t slot = -1;
+    const crowd::AreaEntry* entry = crowd->agentArea(id, &phase, &slot);
+    if (!entry) return -1;
+    writeVec3(out, entry->area.center);
+    out[3] = entry->area.halfWidth;
+    out[4] = entry->area.halfDepth;
+    out[5] = entry->area.angle;
+    out[6] = phase;
+    out[7] = slot;
+    g_resultF64.clear();
+    for (const Vec3& position : entry->slots) g_resultF64.insert(g_resultF64.end(), position.begin(), position.end());
+    g_resultI32.assign(entry->slotOwners.begin(), entry->slotOwners.end());
+    return int(entry->slots.size());
+}
+
 EMSCRIPTEN_KEEPALIVE int navcat_crowd_request_move_velocity(Crowd* crowd, int id, const double* velocity) {
     return crowd->requestMoveVelocity(id, vec3At(velocity)) ? 1 : 0;
 }
@@ -516,6 +556,32 @@ EMSCRIPTEN_KEEPALIVE int navcat_crowd_agent_neighbors(const Crowd* crowd, int id
         g_resultF64.push_back(distSqr[size_t(i)]);
     }
     return count;
+}
+
+/**
+ * out (6 doubles): targetRef, target xyz, revision (bumped by every bake, 0 until an
+ * update has baked the field), bakeMs.
+ * result_f64: 6 doubles per reachable polygon, in order of increasing cost: ref,
+ * cost, nextRef (-1 at the target), exit xyz.
+ * Returns the polygon count, -1 when the agent follows no flow field.
+ */
+EMSCRIPTEN_KEEPALIVE int navcat_crowd_agent_flow_field(const Crowd* crowd, int id, double* out) {
+    const crowd::FlowFieldEntry* entry = crowd->agentFlowField(id);
+    if (!entry) return -1;
+    const FlowField& field = entry->field;
+    out[0] = refToJs(field.targetRef);
+    writeVec3(out + 1, field.targetPosition);
+    out[4] = entry->revision;
+    out[5] = entry->bakeMs;
+    g_resultF64.clear();
+    for (const int32_t index : field.reachable) {
+        const size_t i = size_t(index);
+        g_resultF64.push_back(refToJs(field.nodeRefs[i]));
+        g_resultF64.push_back(field.costs[i]);
+        g_resultF64.push_back(refToJs(field.nextRefs[i]));
+        g_resultF64.insert(g_resultF64.end(), field.exits[i].begin(), field.exits[i].end());
+    }
+    return int(field.reachable.size());
 }
 
 /** result_f64: xyz per agent in slot order, result_i32: matching ids */

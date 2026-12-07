@@ -13,7 +13,7 @@ This repository is a C++17 navmesh library compiled to WebAssembly: navmesh gene
 | --- | --- |
 | `include/navcat/` | Public headers: `math.h` vectors and math, `nav_mesh.h` nav mesh data structures, `generate.h` generation pipeline stages, `query.h` pathfinding and queries, `crowd.h` crowd simulation, `generators.h` one-call generators |
 | `src/generate/` | Navmesh generation pipeline: heightfield → compact_heightfield → regions → contours → poly_mesh → poly_mesh_detail → tile_conversion |
-| `src/query/` | Nav mesh storage and queries: nav_mesh (tiles, links, nodes), search (sliced A*, moveAlongSurface, raycast), straight_path, bv_tree, local_neighbourhood |
+| `src/query/` | Nav mesh storage and queries: nav_mesh (tiles, links, nodes), search (sliced A*, moveAlongSurface, raycast), straight_path, bv_tree, local_neighbourhood, flow_field (per-target Dijkstra fields followed by crowd agents) |
 | `src/crowd/` | Crowd simulation: crowd, agent_store, path_corridor, local_boundary, obstacle_avoidance |
 | `src/blocks/` | Higher-level generators generate_solo / generate_tiled, plus chunky_tri_mesh, flood_fill, merge_positions |
 | `wasm/` | JS interface: `c_api.cpp` (C ABI), `api.post.js` (JS wrapper), `navcat-wasm.d.ts` (types) |

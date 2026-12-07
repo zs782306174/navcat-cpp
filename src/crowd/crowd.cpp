@@ -1,6 +1,7 @@
 
 #include "navcat/crowd.h"
 
+#include <algorithm>
 #include <chrono>
 
 #ifdef __EMSCRIPTEN__
@@ -97,6 +98,41 @@ void fillInt(std::vector<int32_t>& values, int32_t start, int32_t end, int32_t v
 void fillDouble(std::vector<double>& values, int32_t start, int32_t end, double value) {
     for (int32_t i = start; i < end; i++) values[size_t(i)] = value;
 }
+
+/** CrowdUpdateFlags::LIQUID applies to agents that follow a flow field or move into an area */
+bool isLiquid(const crowd::AgentStore& store, size_t slot) {
+    return (store.updateFlags[slot] & CrowdUpdateFlags::LIQUID) != 0 && (store.flowField[slot] >= 0 || store.area[slot] >= 0);
+}
+
+/** the agents of one area, or (without areas) of one flow field, are a team that packs with LIQUID */
+bool sameTeam(const crowd::AgentStore& store, size_t a, size_t b) {
+    if (store.area[a] >= 0 || store.area[b] >= 0) return store.area[a] == store.area[b];
+    return store.flowField[a] >= 0 && store.flowField[a] == store.flowField[b];
+}
+
+/** slots of an area are this many agent diameters apart, so packed agents nearly touch */
+constexpr double AREA_SLOT_SPACING = 1.05;
+/** an agent this close to a waiting one (in sums of radii) joins the queue outside a full area */
+constexpr double AREA_QUEUE_CONTACT = 1.25;
+
+/* CrowdUpdateFlags::ABREAST */
+/** a team's front part: its agents within this distance of its leader, along its way */
+constexpr double ABREAST_FRONT_DEPTH = 3.0;
+/** the front line is measured in bands this many agent radii (maxAgentRadius) wide across the way */
+constexpr double ABREAST_BAND = 2.5;
+/** an agent behind the front follows a teammate ahead within atan(0.58), 30 degrees, of its way */
+constexpr double ABREAST_FOLLOW_CONE = 0.58;
+/** ... that is less than this far away (between their circles) */
+constexpr double ABREAST_FOLLOW_RANGE = 1.0;
+/** ... and closes up to this gap, at most (gap - ABREAST_FOLLOW_GAP) / ABREAST_FOLLOW_TIME faster than it */
+constexpr double ABREAST_FOLLOW_GAP = 0.1;
+constexpr double ABREAST_FOLLOW_TIME = 0.5;
+/** how far ahead of the front line an agent can be without slowing down */
+constexpr double ABREAST_TOLERANCE = 0.3;
+/** ahead of the line by this much more, the agent walks at ABREAST_MIN_FACTOR of its speed */
+constexpr double ABREAST_RANGE = 1.0;
+/** the slowest an agent walks while it waits for the front line */
+constexpr double ABREAST_MIN_FACTOR = 0.25;
 
 } // namespace
 
@@ -201,6 +237,8 @@ int32_t Crowd::addAgent(const NavMesh& navMesh, const Vec3& position, const Agen
 bool Crowd::removeAgent(int32_t id) {
     const int32_t slot = slotOf(id);
     if (slot < 0) return false;
+    releaseFlowField(slot);
+    releaseArea(slot);
     // unregisterAgent moves the last slot into the removed one; the corridors follow
     const size_t lastSlot = corridors_.size() - 1;
     if (size_t(slot) != lastSlot) corridors_[size_t(slot)] = std::move(corridors_[lastSlot]);
@@ -211,6 +249,13 @@ bool Crowd::removeAgent(int32_t id) {
 bool Crowd::requestMoveTarget(int32_t id, NodeRef targetRef, const Vec3& targetPos) {
     const int32_t slot = slotOf(id);
     if (slot < 0) return false;
+    releaseFlowField(slot);
+    releaseArea(slot);
+    setMoveTarget(slot, targetRef, targetPos);
+    return true;
+}
+
+void Crowd::setMoveTarget(int32_t slot, NodeRef targetRef, const Vec3& targetPos) {
     crowd::AgentData& agent = agents_[size_t(slot)];
     const size_t s = size_t(slot);
 
@@ -218,6 +263,8 @@ bool Crowd::requestMoveTarget(int32_t id, NodeRef targetRef, const Vec3& targetP
     store_.targetPositionX[s] = targetPos[0];
     store_.targetPositionY[s] = targetPos[1];
     store_.targetPositionZ[s] = targetPos[2];
+    // the legs kept for the old path's corners
+    agent.cornerLegs.count = 0;
 
     // if the agent already has a corridor path, this is a replan
     agent.targetReplan = false;
@@ -225,7 +272,40 @@ bool Crowd::requestMoveTarget(int32_t id, NodeRef targetRef, const Vec3& targetP
     store_.targetPathIsPartial[s] = 0;
     store_.targetReached[s] = 0;
     store_.targetPathfindingTime[s] = 0; // reset timer for new request
+}
 
+bool Crowd::requestMoveFlowField(int32_t id, NodeRef targetRef, const Vec3& targetPos) {
+    const int32_t slot = slotOf(id);
+    if (slot < 0) return false;
+    releaseArea(slot);
+    setMoveFlowField(slot, targetRef, targetPos);
+    return true;
+}
+
+void Crowd::setMoveFlowField(int32_t slot, NodeRef targetRef, const Vec3& targetPos) {
+    // acquired before the agent's current field is released, so re-requesting the
+    // same target keeps the baked field
+    const int32_t fieldIndex = acquireFlowField(agents_[size_t(slot)].queryFilter, targetRef, targetPos);
+    releaseFlowField(slot);
+    setMoveTarget(slot, targetRef, targetPos);
+    store_.flowField[size_t(slot)] = fieldIndex;
+}
+
+bool Crowd::requestMoveArea(int32_t id, const TargetArea& area, bool flowField) {
+    const int32_t slot = slotOf(id);
+    if (slot < 0) return false;
+    const size_t s = size_t(slot);
+    crowd::AgentData& agent = agents_[s];
+    // acquired before the agent's current area is released, so re-requesting the same area keeps its slots
+    const int32_t areaIndex = acquireArea(area, agent.queryFilter);
+    releaseArea(slot);
+    releaseFlowField(slot);
+    store_.area[s] = areaIndex;
+    agent.areaPhase = crowd::AreaPhase::REQUESTED;
+    agent.areaSlot = -1;
+    agent.areaFlowField = flowField;
+    // updateAreaAgents finds the walkable point to head for before anything reads the target
+    setMoveTarget(slot, crowd::NULL_NODE_REF, area.center);
     return true;
 }
 
@@ -242,6 +322,8 @@ bool Crowd::requestMoveVelocity(int32_t id, const Vec3& velocity) {
     if (slot < 0) return false;
     crowd::AgentData& agent = agents_[size_t(slot)];
     const size_t s = size_t(slot);
+    releaseFlowField(slot);
+    releaseArea(slot);
 
     store_.targetPositionX[s] = velocity[0];
     store_.targetPositionY[s] = velocity[1];
@@ -259,6 +341,8 @@ bool Crowd::resetMoveTarget(int32_t id) {
     if (slot < 0) return false;
     crowd::AgentData& agent = agents_[size_t(slot)];
     const size_t s = size_t(slot);
+    releaseFlowField(slot);
+    releaseArea(slot);
 
     store_.targetRef[s] = crowd::NULL_NODE_REF;
     store_.targetPositionX[s] = 0;
@@ -300,12 +384,19 @@ bool Crowd::setAgentParams(int32_t id, const AgentParams& params) {
     const double cornerOffset = normalizeCornerOffset(params.cornerOffset);
     if (agent.cornerOffset != cornerOffset) {
         agent.cornerOffset = cornerOffset;
-        // recompute the corners on the next update
+        // recompute the corners on the next update, the first leg for the new offset
         store_.cornerCorridorRevision[s] = -1;
+        agent.cornerLegs.count = 0;
     }
     agent.queryFilter = params.queryFilter;
     agent.obstacleAvoidance = params.obstacleAvoidance;
     store_.avoidanceUpdateInterval[s] = normalizeObstacleAvoidanceUpdateInterval(params.obstacleAvoidanceUpdateInterval);
+    // a flow field is baked for one filter: take the route again from the field for the new one
+    const int32_t fieldIndex = store_.flowField[s];
+    if (fieldIndex >= 0 && flowFields_[size_t(fieldIndex)].field.filter.id != agent.queryFilter.id &&
+        store_.targetState[s] != AgentTargetState::NONE) {
+        requestMoveTargetReplan(slot);
+    }
     return true;
 }
 
@@ -419,6 +510,27 @@ const local_boundary::LocalBoundary* Crowd::agentBoundary(int32_t id) const {
     return slot < 0 ? nullptr : &agents_[size_t(slot)].boundary;
 }
 
+const crowd::FlowFieldEntry* Crowd::agentFlowField(int32_t id) const {
+    const int32_t slot = slotOf(id);
+    if (slot < 0 || store_.flowField[size_t(slot)] < 0) return nullptr;
+    return &flowFields_[size_t(store_.flowField[size_t(slot)])];
+}
+
+int Crowd::flowFieldCount() const {
+    int count = 0;
+    for (const crowd::FlowFieldEntry& entry : flowFields_) count += entry.users > 0 ? 1 : 0;
+    return count;
+}
+
+const crowd::AreaEntry* Crowd::agentArea(int32_t id, int32_t* phase, int32_t* slot) const {
+    const int32_t agentSlot = slotOf(id);
+    if (agentSlot < 0 || store_.area[size_t(agentSlot)] < 0) return nullptr;
+    const crowd::AgentData& agent = agents_[size_t(agentSlot)];
+    if (phase) *phase = agent.areaPhase;
+    if (slot) *slot = agent.areaSlot;
+    return &areas_[size_t(store_.area[size_t(agentSlot)])];
+}
+
 int Crowd::agentNeighbors(int32_t id, std::vector<int32_t>& ids, std::vector<double>& distSqr) const {
     // The CSR only changes together with a revision bump, so reading it
     // directly gives the list at the current neighborRevision (including the
@@ -501,6 +613,360 @@ void Crowd::cacheSharedPath(const NavMesh& navMesh, const QueryFilter& filter, N
     }
     it->second.targetPosition = targetPosition;
     it->second.path = path;
+}
+
+/* ------------------------------------------------------------ flow fields */
+
+int32_t Crowd::acquireFlowField(const QueryFilter& filter, NodeRef targetRef, const Vec3& targetPos) {
+    for (size_t index = 0; index < flowFields_.size(); index++) {
+        crowd::FlowFieldEntry& entry = flowFields_[index];
+        const FlowField& field = entry.field;
+        if (entry.users > 0 && field.filter.id == filter.id && field.targetRef == targetRef &&
+            field.targetPosition[0] == targetPos[0] && field.targetPosition[1] == targetPos[1] &&
+            field.targetPosition[2] == targetPos[2]) {
+            entry.users++;
+            return int32_t(index);
+        }
+    }
+
+    const int32_t index = flowFieldPool_.request();
+    if (size_t(index) >= flowFields_.size()) flowFields_.resize(size_t(index) + 1);
+    crowd::FlowFieldEntry& entry = flowFields_[size_t(index)];
+    entry.users = 1;
+    entry.revision = 0;
+    entry.bakeMs = 0;
+    entry.field.targetRef = targetRef;
+    entry.field.targetPosition = targetPos;
+    entry.field.filter = filter;
+    // baked by the next update; a reused entry keeps its array capacity
+    entry.field.navMesh = nullptr;
+    entry.field.reachable.clear();
+    return index;
+}
+
+void Crowd::releaseFlowField(int32_t slot) {
+    const int32_t index = store_.flowField[size_t(slot)];
+    if (index < 0) return;
+    store_.flowField[size_t(slot)] = -1;
+    if (--flowFields_[size_t(index)].users == 0) flowFieldPool_.release(index);
+}
+
+void Crowd::bakeFlowFieldEntry(crowd::FlowFieldEntry& entry, const NavMesh& navMesh) {
+    const double start = now();
+    // bakeFlowField writes these fields of the entry, so pass copies
+    const NodeRef targetRef = entry.field.targetRef;
+    const Vec3 targetPosition = entry.field.targetPosition;
+    const QueryFilter filter = entry.field.filter;
+    bakeFlowField(entry.field, navMesh, targetRef, targetPosition, filter);
+    entry.revision++;
+    entry.bakeMs = now() - start;
+}
+
+void Crowd::updateFlowFieldAgents(const NavMesh& navMesh) {
+    if (flowFields_.empty()) return;
+    crowd::AgentStore& store = store_;
+
+    bool rebaked = false;
+    for (crowd::FlowFieldEntry& entry : flowFields_) {
+        if (entry.users > 0 && entry.revision > 0 && !isFlowFieldCurrent(entry.field, navMesh)) {
+            bakeFlowFieldEntry(entry, navMesh);
+            rebaked = true;
+        }
+    }
+
+    for (int32_t slot = 0; slot < store.count; slot++) {
+        const size_t s = size_t(slot);
+        const int32_t fieldIndex = store.flowField[s];
+        if (fieldIndex < 0 || store.state[s] == AgentState::INVALID) continue;
+        const int32_t targetState = store.targetState[s];
+        // after a rebake the agents still walking an old route take the new one
+        if (targetState == AgentTargetState::REQUESTING ||
+            (rebaked && targetState == AgentTargetState::VALID &&
+             agents_[s].flowFieldRevision != flowFields_[size_t(fieldIndex)].revision)) {
+            applyFlowFieldPath(slot, navMesh);
+        }
+    }
+}
+
+void Crowd::applyFlowFieldPath(int32_t slot, const NavMesh& navMesh) {
+    const size_t s = size_t(slot);
+    crowd::AgentData& agent = agents_[s];
+    const NodeRef targetRef = store_.targetRef[s];
+    const Vec3 targetPosition = storeTargetPosition(slot);
+
+    // checkPathValidity may have moved the target, and setAgentParams changed the filter
+    const FlowField& requested = flowFields_[size_t(store_.flowField[s])].field;
+    if (requested.filter.id != agent.queryFilter.id || requested.targetRef != targetRef ||
+        requested.targetPosition[0] != targetPosition[0] || requested.targetPosition[1] != targetPosition[1] ||
+        requested.targetPosition[2] != targetPosition[2]) {
+        const int32_t fieldIndex = acquireFlowField(agent.queryFilter, targetRef, targetPosition);
+        releaseFlowField(slot);
+        store_.flowField[s] = fieldIndex;
+    }
+
+    // (taken after acquireFlowField, which may grow flowFields_)
+    crowd::FlowFieldEntry& entry = flowFields_[size_t(store_.flowField[s])];
+    if (!isFlowFieldCurrent(entry.field, navMesh)) bakeFlowFieldEntry(entry, navMesh);
+
+    path_corridor::PathCorridor& corridor = corridors_[s];
+    agent.flowFieldRevision = entry.revision;
+    agent.targetReplan = false;
+    store_.targetPathfindingTime[s] = 0;
+    store_.targetPathIsPartial[s] = 0;
+
+    if (!followFlowField(entry.field, navMesh, corridor.firstRef, mergedPath_)) {
+        // the agent's polygon cannot reach the target
+        path_corridor::reset(corridor, corridor.firstRef, storePosition(slot));
+        store_.targetState[s] = AgentTargetState::FAILED;
+        return;
+    }
+    path_corridor::setPath(corridor, targetPosition, mergedPath_);
+    store_.targetState[s] = AgentTargetState::VALID;
+}
+
+/* ------------------------------------------------------------------ areas */
+
+int32_t Crowd::acquireArea(const TargetArea& area, const QueryFilter& filter) {
+    for (size_t index = 0; index < areas_.size(); index++) {
+        crowd::AreaEntry& entry = areas_[index];
+        const TargetArea& other = entry.area;
+        if (entry.users > 0 && entry.filter.id == filter.id && other.center == area.center && other.halfWidth == area.halfWidth &&
+            other.halfDepth == area.halfDepth && other.angle == area.angle) {
+            entry.users++;
+            return int32_t(index);
+        }
+    }
+
+    const int32_t index = areaPool_.request();
+    if (size_t(index) >= areas_.size()) areas_.resize(size_t(index) + 1);
+    crowd::AreaEntry& entry = areas_[size_t(index)];
+    entry.area = area;
+    entry.filter = filter;
+    entry.users = 1;
+    // resolved on the nav mesh by the next update; a reused entry keeps its array capacity
+    entry.navMesh = nullptr;
+    entry.navMeshRevision = -1;
+    entry.approachRef = INVALID_NODE_REF;
+    entry.slotsBuilt = false;
+    entry.slots.clear();
+    entry.slotRefs.clear();
+    entry.slotRows.clear();
+    entry.slotOwners.clear();
+    entry.freeSlots = 0;
+    return index;
+}
+
+void Crowd::releaseArea(int32_t slot) {
+    const size_t s = size_t(slot);
+    const int32_t index = store_.area[s];
+    if (index < 0) return;
+    crowd::AgentData& agent = agents_[s];
+    crowd::AreaEntry& entry = areas_[size_t(index)];
+    if (agent.areaSlot >= 0 && size_t(agent.areaSlot) < entry.slotOwners.size() &&
+        entry.slotOwners[size_t(agent.areaSlot)] == store_.ids[s]) {
+        entry.slotOwners[size_t(agent.areaSlot)] = -1;
+        entry.freeSlots++;
+    }
+    agent.areaSlot = -1;
+    store_.area[s] = -1;
+    if (--entry.users == 0) areaPool_.release(index);
+}
+
+void Crowd::buildAreaSlots(crowd::AreaEntry& entry, const NavMesh& navMesh, const Vec3& from) {
+    const TargetArea& area = entry.area;
+    const double cosine = js::cos(area.angle);
+    const double sine = js::sin(area.angle);
+
+    // fill along the width axis, from the one of the two edges across it that is further from where the
+    // first agent comes in
+    const double alongWidth = (area.center[0] - from[0]) * cosine - (area.center[2] - from[2]) * sine;
+    const double sign = alongWidth >= 0 ? 1 : -1;
+    const double fillX = cosine * sign;
+    const double fillZ = -sine * sign;
+    const double fillExtent = area.halfWidth;
+    const double crossExtent = area.halfDepth;
+    entry.fillDirection = {fillX, fillZ};
+    // (-z, x) is right of (x, z)
+    const double crossX = -fillZ;
+    const double crossZ = fillX;
+
+    // hexagonally packed rows, the far one first; a side shorter than an agent holds one row or column
+    const double radius = maxAgentRadius;
+    const double spacing = 2 * radius * AREA_SLOT_SPACING;
+    const double rowSpacing = spacing * std::sqrt(3.0) * 0.5;
+    const double depthReach = js::max(0, fillExtent - radius);
+    const double crossReach = js::max(0, crossExtent - radius);
+    const int32_t rows = int32_t(std::floor(2 * depthReach / rowSpacing)) + 1;
+    const int32_t columns = int32_t(std::floor(2 * crossReach / spacing)) + 1;
+
+    // only slots that can be reached from the approach point
+    FlowField& reach = areaReach_;
+    bakeFlowField(reach, navMesh, entry.approachRef, entry.approachPosition, entry.filter);
+
+    entry.slots.clear();
+    entry.slotRefs.clear();
+    entry.slotRows.clear();
+    entry.slotOwners.clear();
+    const Vec3 searchHalfExtents{radius * 0.5, agentPlacementHalfExtents[1], radius * 0.5};
+    for (int32_t row = 0; row < rows; row++) {
+        const double depth = depthReach - row * rowSpacing;
+        // every other row is shifted by half a spacing and loses the slot that would stick out
+        const double shift = (row & 1) != 0 ? spacing * 0.5 : 0;
+        for (int32_t column = 0; column < columns; column++) {
+            const double lateral = -(columns - 1) * spacing * 0.5 + column * spacing + shift;
+            if (lateral > crossReach + EPSILON) continue;
+            const Vec3 point{area.center[0] + fillX * depth + crossX * lateral, area.center[1],
+                             area.center[2] + fillZ * depth + crossZ * lateral};
+            const FindNearestPolyResult& nearest =
+                findNearestPoly(nearestPolyResult_, navMesh, point, searchHalfExtents, entry.filter);
+            if (!nearest.success || length2D(nearest.position[0] - point[0], nearest.position[2] - point[2]) > radius * 0.25 ||
+                !(getFlowFieldCost(reach, nearest.nodeRef) < INF)) {
+                continue;
+            }
+            entry.slots.push_back(nearest.position);
+            entry.slotRefs.push_back(nearest.nodeRef);
+            entry.slotRows.push_back(row);
+            entry.slotOwners.push_back(-1);
+        }
+    }
+    entry.freeSlots = int32_t(entry.slots.size());
+    entry.slotsBuilt = true;
+}
+
+bool Crowd::claimAreaSlot(int32_t slot, const NavMesh& navMesh) {
+    const size_t s = size_t(slot);
+    crowd::AgentData& agent = agents_[s];
+    crowd::AreaEntry& entry = areas_[size_t(store_.area[s])];
+    const Vec3 position = storePosition(slot);
+    if (!entry.slotsBuilt) buildAreaSlots(entry, navMesh, position);
+
+    // the deepest row with a free slot (rows are in order), in it the slot nearest to the agent across the fill direction
+    const double crossX = -entry.fillDirection[1];
+    const double crossZ = entry.fillDirection[0];
+    const double lateral = position[0] * crossX + position[2] * crossZ;
+    int32_t best = -1;
+    double bestOffset = INF;
+    for (size_t i = 0; i < entry.slots.size(); i++) {
+        if (best >= 0 && entry.slotRows[i] > entry.slotRows[size_t(best)]) break;
+        if (entry.slotOwners[i] >= 0) continue;
+        const double offset = std::fabs(entry.slots[i][0] * crossX + entry.slots[i][2] * crossZ - lateral);
+        if (best < 0 || offset < bestOffset) {
+            best = int32_t(i);
+            bestOffset = offset;
+        }
+    }
+    if (best < 0) return false;
+
+    entry.slotOwners[size_t(best)] = store_.ids[s];
+    entry.freeSlots--;
+    agent.areaSlot = best;
+    agent.areaPhase = crowd::AreaPhase::SLOT;
+    // the slot is near: its own path, not the shared flow field
+    releaseFlowField(slot);
+    setMoveTarget(slot, entry.slotRefs[size_t(best)], entry.slots[size_t(best)]);
+    return true;
+}
+
+void Crowd::updateAreaAgents(const NavMesh& navMesh) {
+    if (areas_.empty()) return;
+    crowd::AgentStore& store = store_;
+
+    // resolve the areas on this nav mesh; on a changed one the slots are built again and the agents walk in again
+    for (size_t index = 0; index < areas_.size(); index++) {
+        crowd::AreaEntry& entry = areas_[index];
+        if (entry.users == 0 || (entry.navMesh == &navMesh && entry.navMeshRevision == int64_t(navMesh.revision))) continue;
+        const bool changed = entry.navMesh != nullptr;
+        entry.navMesh = &navMesh;
+        entry.navMeshRevision = int64_t(navMesh.revision);
+        const double reach = js::max(entry.area.halfWidth, entry.area.halfDepth) + maxAgentRadius;
+        const FindNearestPolyResult& nearest = findNearestPoly(nearestPolyResult_, navMesh, entry.area.center,
+                                                               {reach, agentPlacementHalfExtents[1], reach}, entry.filter);
+        entry.approachRef = nearest.success ? nearest.nodeRef : INVALID_NODE_REF;
+        entry.approachPosition = nearest.success ? nearest.position : entry.area.center;
+        entry.slotsBuilt = false;
+        entry.slots.clear();
+        entry.slotRefs.clear();
+        entry.slotRows.clear();
+        entry.slotOwners.clear();
+        entry.freeSlots = 0;
+        if (!changed) continue;
+        for (int32_t slot = 0; slot < store.count; slot++) {
+            if (store.area[size_t(slot)] != int32_t(index)) continue;
+            agents_[size_t(slot)].areaPhase = crowd::AreaPhase::REQUESTED;
+            agents_[size_t(slot)].areaSlot = -1;
+        }
+    }
+
+    for (int32_t slot = 0; slot < store.count; slot++) {
+        const size_t s = size_t(slot);
+        const int32_t index = store.area[s];
+        if (index < 0 || store.state[s] == AgentState::INVALID) continue;
+        crowd::AgentData& agent = agents_[s];
+        // (no area is added in this loop, so the reference stays valid)
+        const crowd::AreaEntry& entry = areas_[size_t(index)];
+
+        // an agent pushed off its slot by the ones still coming in walks back, so the area keeps its fill
+        if (agent.areaPhase == crowd::AreaPhase::SLOT) {
+            const Vec3& slotPosition = entry.slots[size_t(agent.areaSlot)];
+            const double holdDistance = 2 * store.radius[s];
+            if (store.targetReached[s] != 0 &&
+                length2D(store.positionX[s] - slotPosition[0], store.positionZ[s] - slotPosition[2]) > holdDistance) {
+                store.targetReached[s] = 0;
+            }
+            continue;
+        }
+
+        if (agent.areaPhase == crowd::AreaPhase::REQUESTED) {
+            if (entry.approachRef == INVALID_NODE_REF) {
+                // nowhere walkable in or near the area
+                store.targetState[s] = AgentTargetState::FAILED;
+                continue;
+            }
+            if (agent.areaFlowField) {
+                setMoveFlowField(slot, entry.approachRef, entry.approachPosition);
+            } else {
+                setMoveTarget(slot, entry.approachRef, entry.approachPosition);
+            }
+            agent.areaPhase = crowd::AreaPhase::APPROACHING;
+        }
+        // a waiting agent has arrived already and moves in as soon as a slot is free
+        if (agent.areaPhase == crowd::AreaPhase::WAITING) {
+            if (entry.freeSlots > 0) claimAreaSlot(slot, navMesh);
+            continue;
+        }
+        if (agent.areaPhase != crowd::AreaPhase::APPROACHING) continue;
+
+        // with every slot taken, an agent that walks into the ones waiting joins them, so the queue does not
+        // push them into the area
+        bool joinsQueue = false;
+        if (entry.slotsBuilt && entry.freeSlots == 0) {
+            const int32_t neighborStart = store.neighborStarts[s];
+            for (int32_t i = neighborStart; i < neighborStart + store.neighborCounts[s] && !joinsQueue; i++) {
+                const size_t other = size_t(store.neighborSlots[size_t(i)]);
+                const double contact = (store.radius[s] + store.radius[other]) * AREA_QUEUE_CONTACT;
+                joinsQueue =
+                    store.area[other] == index && agents_[other].areaPhase == crowd::AreaPhase::WAITING &&
+                    length2D(store.positionX[s] - store.positionX[other], store.positionZ[s] - store.positionZ[other]) <= contact;
+            }
+        }
+
+        // arrived: inside the area grown by 2 * maxAgentRadius
+        const TargetArea& area = entry.area;
+        const double x = store.positionX[s] - area.center[0];
+        const double z = store.positionZ[s] - area.center[2];
+        const double margin = 2 * maxAgentRadius;
+        const double cosine = js::cos(area.angle);
+        const double sine = js::sin(area.angle);
+        if (!joinsQueue && (std::fabs(x * cosine - z * sine) > area.halfWidth + margin ||
+                            std::fabs(x * sine + z * cosine) > area.halfDepth + margin)) {
+            continue;
+        }
+        if (!joinsQueue && claimAreaSlot(slot, navMesh)) continue;
+        // every slot is taken: stop here, outside the area, until one is free
+        agent.areaPhase = crowd::AreaPhase::WAITING;
+        releaseFlowField(slot);
+        setMoveTarget(slot, corridors_[s].firstRef, storePosition(slot));
+    }
 }
 
 /* ---------------------------------------------------------- path handling */
@@ -653,6 +1119,8 @@ void Crowd::checkPathValidity(const NavMesh& navMesh, double deltaTime) {
                     // could not find location in navmesh, set agent state to invalid
                     store.targetState[s] = AgentTargetState::NONE;
                     store.targetRef[s] = crowd::NULL_NODE_REF;
+                    releaseFlowField(slot);
+                    releaseArea(slot);
                     path_corridor::reset(corridors_[s], INVALID_NODE_REF, storePosition(slot));
                 } else {
                     // target poly became invalid, update to nearest valid poly
@@ -711,6 +1179,8 @@ void Crowd::updateTopologyOptimization(const NavMesh& navMesh, double deltaTime)
         const size_t s = size_t(slot);
         if (store_.targetState[s] == AgentTargetState::NONE || store_.targetState[s] == AgentTargetState::VELOCITY) continue;
         if ((store_.updateFlags[s] & CrowdUpdateFlags::OPTIMIZE_TOPO) == 0) continue;
+        // a flow-field route is already the cheapest one
+        if (store_.flowField[s] >= 0) continue;
 
         store_.topologyOptTime[s] += deltaTime;
 
@@ -730,6 +1200,9 @@ void Crowd::updateTopologyOptimization(const NavMesh& navMesh, double deltaTime)
 
 void Crowd::updateMoveRequests(const NavMesh& navMesh, double deltaTime) {
     crowd::AgentStore& store = store_;
+
+    // flow-field agents take their route from a baked field instead of a search
+    updateFlowFieldAgents(navMesh);
 
     // Initial searches and continued searches share one budget. This bounds the
     // request-frame cost when a large group receives a target at once.
@@ -758,7 +1231,8 @@ void Crowd::updateMoveRequests(const NavMesh& navMesh, double deltaTime) {
         const size_t s = size_t(slot);
         crowd::AgentData& agent = agents_[s];
         if (store.state[s] == AgentState::INVALID || store.targetState[s] == AgentTargetState::NONE ||
-            store.targetState[s] == AgentTargetState::VELOCITY || store.targetRef[s] == crowd::NULL_NODE_REF) {
+            store.targetState[s] == AgentTargetState::VELOCITY || store.targetRef[s] == crowd::NULL_NODE_REF ||
+            store.flowField[s] >= 0) {
             continue;
         }
 
@@ -939,6 +1413,8 @@ void Crowd::selectPlanningAgents() {
     for (int32_t activeIndex = 0; activeIndex < store.walkingCount; activeIndex++) {
         const size_t s = size_t(store.walkingSlots[size_t(activeIndex)]);
         if ((store.updateFlags[s] & CrowdUpdateFlags::OBSTACLE_AVOIDANCE) == 0) continue;
+        // a packed liquid agent on a held velocity would walk into the agents around it
+        if (isLiquid(store, s)) continue;
         const double interval = store.avoidanceUpdateInterval[s];
         if (interval <= 1) continue;
         // one avoidance solve every `interval` updates, phased by the tick (which starts at the agent id)
@@ -1380,7 +1856,7 @@ void Crowd::updateCorners(const NavMesh& navMesh, double deltaTime) {
 
         if (agent.corners.empty() || cornerPositionDirty || corridorDirty || nearIntermediateCorner) {
             if (!path_corridor::findCorners(corridors_[s], navMesh, 3, agent.corners, corridorScratch_, agent.cornerOffset,
-                                            agent.queryFilter)) {
+                                            agent.queryFilter, &agent.cornerLegs)) {
                 store.cornerCorridorRevision[s] = -1;
                 continue;
             }
@@ -1391,7 +1867,8 @@ void Crowd::updateCorners(const NavMesh& navMesh, double deltaTime) {
         }
 
         // check to see if the corner after the next corner is directly visible, and short cut to there
-        if ((store.updateFlags[s] & CrowdUpdateFlags::OPTIMIZE_VIS) != 0 && !agent.corners.empty()) {
+        // (a flow-field route is kept as the field gives it)
+        if ((store.updateFlags[s] & CrowdUpdateFlags::OPTIMIZE_VIS) != 0 && store.flowField[s] < 0 && !agent.corners.empty()) {
             store.visibilityOptimizationTime[s] += deltaTime;
             if (store.visibilityOptimizationTime[s] >= VISIBILITY_OPTIMIZATION_INTERVAL) {
                 store.visibilityOptimizationTime[s] -= VISIBILITY_OPTIMIZATION_INTERVAL;
@@ -1434,6 +1911,106 @@ void Crowd::stopAgentMotion(int32_t slot) {
     store_.velocityX[s] = 0;
     store_.velocityY[s] = 0;
     store_.velocityZ[s] = 0;
+}
+
+void Crowd::updateAbreastFronts() {
+    crowd::AgentStore& store = store_;
+    abreastTeams_.assign(size_t(store.count), -1);
+    abreastProgress_.assign(size_t(store.count), -INF);
+    abreastKeys_.clear();
+
+    // the ABREAST agents walking to one target are a team; each walks towards its next corner
+    for (int32_t activeIndex = 0; activeIndex < store.walkingCount; activeIndex++) {
+        const size_t s = size_t(store.walkingSlots[size_t(activeIndex)]);
+        if ((store.updateFlags[s] & CrowdUpdateFlags::ABREAST) == 0 || store.targetState[s] != AgentTargetState::VALID ||
+            store.targetReached[s] != 0 || agents_[s].corners.empty()) {
+            continue;
+        }
+        const Vec3& corner = agents_[s].corners[0].position;
+        const double length = length2D(corner[0] - store.positionX[s], corner[2] - store.positionZ[s]);
+        if (length < EPSILON) continue;
+        const crowd::AbreastKey key{store.targetRef[s],
+                                    {store.targetPositionX[s], store.targetPositionY[s], store.targetPositionZ[s]}};
+        size_t team = 0;
+        while (team < abreastKeys_.size() && !(abreastKeys_[team] == key)) team++;
+        if (team == abreastKeys_.size()) abreastKeys_.push_back(key);
+        abreastTeams_[s] = int32_t(team);
+    }
+    const size_t teams = abreastKeys_.size();
+    if (teams == 0) return;
+
+    // a team stops keeping abreast once its first agent arrives: the others crowd in around the target as they come
+    for (int32_t activeIndex = 0; activeIndex < store.walkingCount; activeIndex++) {
+        const size_t s = size_t(store.walkingSlots[size_t(activeIndex)]);
+        if ((store.updateFlags[s] & CrowdUpdateFlags::ABREAST) == 0 || store.targetReached[s] == 0) continue;
+        const crowd::AbreastKey key{store.targetRef[s],
+                                    {store.targetPositionX[s], store.targetPositionY[s], store.targetPositionZ[s]}};
+        for (size_t team = 0; team < teams; team++) {
+            if (!(abreastKeys_[team] == key)) continue;
+            for (int32_t& member : abreastTeams_) member = member == int32_t(team) ? -1 : member;
+        }
+    }
+
+    // the team's way: the mean of its agents' ways, then of the ways of its front part, the agents within
+    // ABREAST_FRONT_DEPTH of its leader along it (in a turn, the way the front walks)
+    const auto direction = [&](size_t s) {
+        const Vec3& corner = agents_[s].corners[0].position;
+        const double x = corner[0] - store.positionX[s];
+        const double z = corner[2] - store.positionZ[s];
+        const double length = length2D(x, z);
+        return Vec2{x / length, z / length};
+    };
+    std::vector<Vec2>& ways = abreastWays_;
+    std::vector<double>& leaders = abreastLines_;
+    for (int pass = 0; pass < 2; pass++) {
+        std::vector<Vec2> sums(teams, Vec2{0, 0});
+        for (size_t s = 0; s < abreastTeams_.size(); s++) {
+            const int32_t team = abreastTeams_[s];
+            if (team < 0 || (pass == 1 && !(abreastProgress_[s] >= leaders[size_t(team)] - ABREAST_FRONT_DEPTH))) continue;
+            const Vec2 way = direction(s);
+            sums[size_t(team)][0] += way[0];
+            sums[size_t(team)][1] += way[1];
+        }
+        ways.assign(teams, Vec2{0, 0});
+        for (size_t team = 0; team < teams; team++) {
+            const double length = length2D(sums[team][0], sums[team][1]);
+            if (length > EPSILON) ways[team] = {sums[team][0] / length, sums[team][1] / length};
+        }
+        leaders.assign(teams, -INF);
+        for (size_t s = 0; s < abreastTeams_.size(); s++) {
+            const int32_t team = abreastTeams_[s];
+            if (team < 0) continue;
+            abreastProgress_[s] = store.positionX[s] * ways[size_t(team)][0] + store.positionZ[s] * ways[size_t(team)][1];
+            leaders[size_t(team)] = js::max(leaders[size_t(team)], abreastProgress_[s]);
+        }
+    }
+
+    // the front line: across the way, bands ABREAST_BAND wide; the line is the furthest back of the bands' leaders
+    std::vector<crowd::AbreastSample>& samples = abreastSamples_;
+    samples.clear();
+    for (size_t s = 0; s < abreastTeams_.size(); s++) {
+        const int32_t team = abreastTeams_[s];
+        if (team < 0 || !(abreastProgress_[s] >= leaders[size_t(team)] - ABREAST_FRONT_DEPTH)) continue;
+        const Vec2& way = ways[size_t(team)];
+        samples.push_back({team, int32_t(s), -store.positionX[s] * way[1] + store.positionZ[s] * way[0], abreastProgress_[s]});
+    }
+    std::sort(samples.begin(), samples.end(), [](const crowd::AbreastSample& a, const crowd::AbreastSample& b) {
+        return a.team != b.team ? a.team < b.team : a.across < b.across;
+    });
+    const double band = maxAgentRadius * ABREAST_BAND;
+    std::vector<double> lines(teams, INF);
+    abreastLeads_.assign(size_t(store.count), 0);
+    for (size_t i = 0; i < samples.size();) {
+        const int32_t team = samples[i].team;
+        const double bandEnd = samples[i].across + band;
+        size_t bandLeader = i;
+        for (; i < samples.size() && samples[i].team == team && samples[i].across < bandEnd; i++) {
+            if (samples[i].progress > samples[bandLeader].progress) bandLeader = i;
+        }
+        abreastLeads_[size_t(samples[bandLeader].slot)] = 1;
+        lines[size_t(team)] = js::min(lines[size_t(team)], samples[bandLeader].progress);
+    }
+    abreastLines_.swap(lines);
 }
 
 void Crowd::updateSteering() {
@@ -1491,7 +2068,9 @@ void Crowd::updateSteering() {
             double directionX = p0[0] - positionX;
             double directionZ = p0[2] - positionZ;
 
-            if ((store.updateFlags[s] & CrowdUpdateFlags::ANTICIPATE_TURNS) != 0) {
+            // anticipate the turn after the next corner; a liquid agent does not, cutting towards that corner
+            // would cross the agents beside it
+            if ((store.updateFlags[s] & CrowdUpdateFlags::ANTICIPATE_TURNS) != 0 && !isLiquid(store, s)) {
                 const Vec3& p1 = corners[corners.size() > 1 ? 1 : 0].position;
                 double direction1X = p1[0] - positionX;
                 double direction1Z = p1[2] - positionZ;
@@ -1533,6 +2112,50 @@ void Crowd::updateSteering() {
                 const double scale = allowedSpeed / speed;
                 desiredX *= scale;
                 desiredZ *= scale;
+            }
+        }
+
+        // keep abreast: an agent ahead of its team's front line slows down until the line is level with it
+        if (s < abreastTeams_.size() && abreastTeams_[s] >= 0) {
+            const int32_t team = abreastTeams_[s];
+            const double ahead = abreastProgress_[s] - abreastLines_[size_t(team)] - ABREAST_TOLERANCE;
+            if (ahead > 0) {
+                const double factor = js::max(ABREAST_MIN_FACTOR, 1 - ahead / ABREAST_RANGE);
+                desiredX *= factor;
+                desiredZ *= factor;
+                allowedSpeed *= factor;
+            }
+            // the rows behind keep their distance to a slower teammate right ahead, instead of closing up on a
+            // waiting front (band leaders do not: a lagging one has to catch up)
+            const double speed = length2D(desiredX, desiredZ);
+            if (abreastLeads_[s] == 0 && speed > 0.001) {
+                const double forwardX = desiredX / speed;
+                const double forwardZ = desiredZ / speed;
+                double cap = INF;
+                const int32_t start = store.neighborStarts[s];
+                for (int32_t i = start; i < start + store.neighborCounts[s]; i++) {
+                    const size_t other = size_t(store.neighborSlots[size_t(i)]);
+                    // only a teammate that waits for the front line holds the agents behind it back
+                    if (abreastTeams_[other] != team ||
+                        !(abreastProgress_[other] - abreastLines_[size_t(team)] - ABREAST_TOLERANCE > 0)) {
+                        continue;
+                    }
+                    const double dx = store.positionX[other] - positionX;
+                    const double dz = store.positionZ[other] - positionZ;
+                    const double along = dx * forwardX + dz * forwardZ;
+                    const double gap = along - store.radius[s] - store.radius[other];
+                    if (along <= 0 || gap > ABREAST_FOLLOW_RANGE ||
+                        std::fabs(-dx * forwardZ + dz * forwardX) > along * ABREAST_FOLLOW_CONE) {
+                        continue;
+                    }
+                    const double otherSpeed = store.velocityX[other] * forwardX + store.velocityZ[other] * forwardZ;
+                    cap = js::min(cap, js::max(0, otherSpeed + (gap - ABREAST_FOLLOW_GAP) / ABREAST_FOLLOW_TIME));
+                }
+                if (cap < speed) {
+                    desiredX *= cap / speed;
+                    desiredZ *= cap / speed;
+                    allowedSpeed = js::min(allowedSpeed, cap);
+                }
             }
         }
 
@@ -1610,11 +2233,14 @@ void Crowd::updateVelocityPlanning(int32_t maxAvoidanceNeighbors, double maxAvoi
         // reset obstacle query
         obstacle_avoidance::resetObstacleAvoidanceQuery(query);
 
-        // add neighboring agents as circular obstacles
+        // add neighboring agents as circular obstacles; a liquid agent packs against the agents of its own flow field
+        // (collisions keep them apart) and avoids only the others
         const int32_t neighborStart = store.neighborStarts[s];
         const int32_t neighborEnd = neighborStart + store.neighborCounts[s];
+        const bool packs = isLiquid(store, s);
         for (int32_t neighborIndex = neighborStart; neighborIndex < neighborEnd; neighborIndex++) {
             const size_t neighborSlot = size_t(store.neighborSlots[size_t(neighborIndex)]);
+            if (packs && sameTeam(store, s, neighborSlot)) continue;
             obstacle_avoidance::addCircleObstacleValues(
                 query, store.positionX[neighborSlot], store.positionY[neighborSlot], store.positionZ[neighborSlot],
                 store.radius[neighborSlot], store.velocityX[neighborSlot], store.velocityZ[neighborSlot],
@@ -1826,7 +2452,16 @@ void Crowd::updateCorridors(const NavMesh& navMesh) {
         }
 
         if (moved) {
+            const NodeRef firstRef = corridor.firstRef;
             path_corridor::movePosition(corridor, storePosition(slot), navMesh, agent.queryFilter, corridorScratch_);
+
+            // a flow-field agent on a new polygon takes the field's route from there,
+            // which also puts an agent pushed off its route back on the cheapest one
+            const int32_t fieldIndex = store.flowField[s];
+            if (fieldIndex >= 0 && corridor.firstRef != firstRef && store.targetState[s] == AgentTargetState::VALID &&
+                followFlowField(flowFields_[size_t(fieldIndex)].field, navMesh, corridor.firstRef, mergedPath_)) {
+                path_corridor::setPath(corridor, corridor.target, mergedPath_);
+            }
         }
 
         // get valid constrained position back
@@ -1855,8 +2490,9 @@ void Crowd::update(const NavMesh& navMesh, double deltaTime) {
     selectPlanningAgents();
     if (profiling) recordProfileStage(profile, CrowdUpdateStage::SYNC, stageStart);
 
-    // check whether agent paths are still valid
+    // walk area agents to their area and on arrival to a slot, then check whether agent paths are still valid
     if (profiling) stageStart = now();
+    updateAreaAgents(navMesh);
     checkPathValidity(navMesh, deltaTime);
     if (profiling) recordProfileStage(profile, CrowdUpdateStage::PATH_VALIDITY, stageStart);
 
@@ -1902,6 +2538,7 @@ void Crowd::update(const NavMesh& navMesh, double deltaTime) {
 
     // calculate steering
     if (profiling) stageStart = now();
+    updateAbreastFronts();
     updateSteering();
     if (profiling) recordProfileStage(profile, CrowdUpdateStage::STEERING, stageStart);
 

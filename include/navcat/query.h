@@ -1,5 +1,6 @@
 #pragma once
 
+#include <utility>
 #include <vector>
 
 #include "navcat/nav_mesh.h"
@@ -236,5 +237,71 @@ struct PolyWallSegmentsResult {
 
 PolyWallSegmentsResult& getPolyWallSegments(const NavMesh& navMesh, NodeRef nodeRef, const QueryFilter& filter,
                                             bool includePortals, PolyWallSegmentsResult& out);
+
+/* ----------------------------------------------------------- flow field */
+
+/**
+ * The cheapest route from every polygon to one target, baked by a Dijkstra
+ * search outwards from the target over the polygon links. Costs are the
+ * filter's costs measured like the A* search: between portal midpoints, with
+ * the last leg ending at the target position. The per-node arrays are indexed
+ * by node index. A field belongs to one nav mesh revision, see isFlowFieldCurrent.
+ */
+struct FlowField {
+    NodeRef targetRef = INVALID_NODE_REF;
+    Vec3 targetPosition{0, 0, 0};
+    /** copied by bakeFlowField */
+    QueryFilter filter;
+    /** the nav mesh and revision the field was baked for, null before the first bake */
+    const NavMesh* navMesh = nullptr;
+    int64_t navMeshRevision = -1;
+
+    /** per node index: the node's ref at bake time, so a later node at the same index does not match */
+    std::vector<NodeRef> nodeRefs;
+    /** per node index: cost from the node's exit to the target, INF when the target cannot be reached */
+    std::vector<double> costs;
+    /** per node index: the next node towards the target, INVALID_NODE_REF at the target and when unreachable */
+    std::vector<NodeRef> nextRefs;
+    /** per node index: where the route leaves the node, the midpoint of the portal to the next node (the target position at the
+     * target) */
+    std::vector<Vec3> exits;
+    /** node indices of the reachable nodes in order of increasing cost, the target first */
+    std::vector<int32_t> reachable;
+
+    /* scratch */
+    /** open list of (cost, node index), a binary min-heap */
+    std::vector<std::pair<double, int32_t>> open;
+    std::vector<uint8_t> settled;
+};
+
+/**
+ * Bakes the field towards targetRef / targetPosition. Returns false, leaving no
+ * reachable node, when the target is invalid or does not pass the filter.
+ */
+bool bakeFlowField(FlowField& field, const NavMesh& navMesh, NodeRef targetRef, const Vec3& targetPosition,
+                   const QueryFilter& filter);
+
+/** whether the field was baked for this nav mesh at its current revision */
+bool isFlowFieldCurrent(const FlowField& field, const NavMesh& navMesh);
+
+/** cost from the node's exit to the target, INF when the node cannot reach the target */
+double getFlowFieldCost(const FlowField& field, NodeRef nodeRef);
+
+/**
+ * Cost from `position` inside nodeRef to the target: the distance to the node's
+ * exit plus the node's cost. INF when the node cannot reach the target.
+ */
+double getFlowFieldCostFrom(const FlowField& field, NodeRef nodeRef, const Vec3& position);
+
+/** the next node towards the target, INVALID_NODE_REF at the target and when the node cannot reach it */
+NodeRef getFlowFieldNext(const FlowField& field, NodeRef nodeRef);
+
+/**
+ * Writes the node path from startRef to the target (both included) to `out`.
+ * A startRef outside the field (one that fails the filter) steps to the linked
+ * node with the cheapest route first, as the A* search does not filter its start
+ * node. Returns false, with `out` cleared, when startRef cannot reach the target.
+ */
+bool followFlowField(const FlowField& field, const NavMesh& navMesh, NodeRef startRef, std::vector<NodeRef>& out);
 
 } // namespace navcat
